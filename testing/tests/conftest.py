@@ -4,8 +4,13 @@ Each image builds pyDiSCaMB once: natively for the cpu backend, with SYCL for
 GPU backends. ``run_in_env`` runs Python in that build; a SYCL build also runs
 the CPU engines, which is how a test compares Engine4 with Engine3. Tests that
 need the SYCL build are marked ``@pytest.mark.sycl`` and skipped elsewhere.
+
+``run_in_env(..., build="ref")`` runs in the reference build instead (SYCL=OFF,
+OpenMP): a second build next to the SYCL one in GPU images, the only build in
+cpu images. Tests marked ``veryslow`` run only with ``--run-veryslow``.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -16,8 +21,6 @@ from typing import Optional, Sequence, Union
 
 import pytest
 
-WORKLOAD = Path(__file__).parent / "workloads" / "taam_fcalc.py"
-WARMUP_STRUCTURE = "doc/data/tyrosine.pdb"
 
 
 @dataclass(frozen=True)
@@ -28,20 +31,33 @@ class EnvRun:
     wall_time_s: float
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--run-veryslow",
+        action="store_true",
+        help="also run tests marked veryslow (large structures, full protocols)",
+    )
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "sycl: needs pyDiSCaMB built with SYCL (a GPU backend)"
+    )
+    config.addinivalue_line(
+        "markers", "veryslow: runs for tens of minutes; needs --run-veryslow"
     )
 
 
 def pytest_collection_modifyitems(config, items):
     build = os.environ.get("DISCAMB_TEST_BUILD")
-    if build == "sycl":
-        return
-    skip = pytest.mark.skip(reason=f"needs the sycl build, this image has {build!r}")
+    skip_sycl = pytest.mark.skip(reason=f"needs the sycl build, this image has {build!r}")
+    skip_slow = pytest.mark.skip(reason="veryslow; run with --run-veryslow")
+    run_slow = config.getoption("--run-veryslow")
     for item in items:
-        if "sycl" in item.keywords:
-            item.add_marker(skip)
+        if build != "sycl" and "sycl" in item.keywords:
+            item.add_marker(skip_sycl)
+        if not run_slow and "veryslow" in item.keywords:
+            item.add_marker(skip_slow)
 
 
 class _LabeledStream:
@@ -110,26 +126,53 @@ def source_dir() -> Path:
 
 
 @pytest.fixture(scope="session")
-def run_in_env():
-    """Return ``run(script, args=(), timeout=None, check=True) -> EnvRun``.
+def cache_dir() -> Path:
+    path = Path(_setting("DISCAMB_TEST_CACHE"))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+@pytest.fixture(scope="session")
+def build_dirs() -> dict:
+    return {
+        "test": Path(_setting("DISCAMB_TEST_BUILD_DIR")),
+        "ref": Path(_setting("DISCAMB_TEST_REF_BUILD_DIR")),
+    }
+
+
+@pytest.fixture(scope="session")
+def run_in_env(tmp_path_factory):
+    """Return ``run(script, args=(), timeout=None, check=True, build="test",
+    extra_env=None, cwd=None) -> EnvRun``.
 
     ``script`` is a path to a Python file or a string of Python code.
     """
     env_exec = _setting("DISCAMB_TEST_ENV_EXEC")
+    ref_site = os.environ.get("DISCAMB_TEST_REF_SITE", "")
+    # discamb writes scratch files (asignment_struct.xyz) to the working directory
+    default_cwd = tmp_path_factory.mktemp("cwd")
 
     def run(
         script: Union[str, Path],
         args: Sequence[str] = (),
         timeout: Optional[float] = None,
         check: bool = True,
+        build: str = "test",
+        extra_env: Optional[dict] = None,
+        cwd: Optional[Path] = None,
     ) -> EnvRun:
         target = [str(script)] if isinstance(script, Path) else ["-c", script]
+        env = dict(os.environ, **(extra_env or {}))
+        if build == "ref" and ref_site:
+            env["PYTHONPATH"] = ref_site
         start = time.perf_counter()
         proc = subprocess.run(
             [env_exec, "python", *target, *args],
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
+            cwd=cwd or default_cwd,
         )
         result = EnvRun(
             proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - start
@@ -142,15 +185,47 @@ def run_in_env():
 
 
 @pytest.fixture(scope="session")
-def sycl_warmup(run_in_env, source_dir):
+def calc(run_in_env, source_dir, cache_dir, tmp_path_factory):
+    """``sf.Calculator`` for running jobs in either build (see sf.py)."""
+    import sf
+
+    fingerprints = {
+        "ref": sf.source_fingerprint(source_dir, with_engine4=False),
+        "test": sf.source_fingerprint(source_dir, with_engine4=True),
+    }
+    return sf.Calculator(
+        run_in_env, cache_dir, fingerprints, tmp_path_factory.mktemp("sf")
+    )
+
+
+@pytest.fixture
+def report(request, results_dir):
+    """``report(data)`` saves ``data`` as results/<module>/<test>.json and prints it."""
+
+    def save(data: dict) -> None:
+        out = results_dir / request.module.__name__ / f"{request.node.name}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(data, indent=2, default=float)
+        out.write_text(text + "\n")
+        print(text)
+
+    return save
+
+
+@pytest.fixture(scope="session")
+def sycl_warmup(calc):
     """Run Engine4 once on a tiny structure so later SYCL runs exclude kernel JIT.
 
     The CUDA driver compiles the PTX module on first load and keeps the result
     in its on-disk cache, so the compile cost is paid here, once per container.
     """
-    run = run_in_env(
-        WORKLOAD, args=[str(source_dir / WARMUP_STRUCTURE), "CPU_v4", "2.0"]
-    )
+    import models
+    import structures
+    from sf import GPU_FP64
+
+    model = models.t0("xray")
+    hkl = structures.miller_indices(model.xrs(), 2.0)
+    run = calc.run(GPU_FP64, model, hkl, [{"op": "f_calc", "name": "f"}])
     print(
-        f"\n[sycl warm-up] Engine4 on tyrosine: {run.wall_time_s:.1f}s (includes kernel JIT)"
+        f"\n[sycl warm-up] Engine4 on tyrosine: {run.wall_s:.1f}s (includes kernel JIT)"
     )

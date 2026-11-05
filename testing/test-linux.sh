@@ -25,6 +25,7 @@ Options:
                           detected; supported: ${SUPPORTED_BACKENDS[*]})
   -p, --pydiscamb-dir DIR pyDiSCaMB tree to test (default: $(cd "$SCRIPT_DIR/../../.." && pwd))
   -o, --output-dir DIR    where logs and results go (default: testing/results/<timestamp>)
+  -c, --cache-dir DIR     reference results reused between runs (default: testing/cache)
   -g, --git               test sources cloned from git instead of the local tree;
                           honours PYDISCAMB_REPO, PYDISCAMB_REF, DISCAMB_REPO, DISCAMB_REF
   -d, --debug             also show progress, image builds and container setup
@@ -154,6 +155,7 @@ systems_arg=""
 backends_arg=""
 PYDISCAMB_DIR="$SCRIPT_DIR/../../.."
 OUTPUT_DIR="$SCRIPT_DIR/results/$(date +%Y%m%d-%H%M%S)"
+CACHE_DIR="$SCRIPT_DIR/cache"
 SOURCE_MODE=local
 pytest_args=()
 
@@ -163,6 +165,7 @@ while [ $# -gt 0 ]; do
         -b|--backends) backends_arg=${2:?}; shift 2 ;;
         -p|--pydiscamb-dir) PYDISCAMB_DIR=${2:?}; shift 2 ;;
         -o|--output-dir) OUTPUT_DIR=${2:?}; shift 2 ;;
+        -c|--cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
         -g|--git) SOURCE_MODE=git; shift ;;
         -d|--debug) DEBUG=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -198,6 +201,8 @@ done
 
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
+mkdir -p "$CACHE_DIR"
+CACHE_DIR=$(cd "$CACHE_DIR" && pwd)
 running_container=""
 trap '[ -n "$running_container" ] && docker kill "$running_container" >/dev/null 2>&1' EXIT
 trap 'exit 130' INT TERM
@@ -268,7 +273,9 @@ for backend in "${backends[@]}"; do
             -e PYTEST_ARGS="${pytest_args[*]}"
             -e DEBUG="$DEBUG"
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)"
-            -v "$result_dir:/results")
+            -v "$result_dir:/results"
+            -v "$CACHE_DIR/$tag:/cache")
+        mkdir -p "$CACHE_DIR/$tag"
         if [ "$SOURCE_MODE" = local ]; then
             run_args+=(-v "$PYDISCAMB_DIR:/src:ro")
         else
