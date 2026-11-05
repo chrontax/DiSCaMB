@@ -10,13 +10,9 @@ operations run in order on one wrapper:
   {"op": "f_calc", "name": ...}                       F through the f_calc path
   {"op": "gradients", "name": ..., "dtarget": <.npy>,
    "select": [site, adp, occ], "conj": false}         F and target derivatives
-  {"op": "sumsq", "name": ..., "dtarget": <.npy>, "k": K, "seed": s}
-      mean over K sign-flipped dT/dF of g_i^2, the estimate of sum_k t_ki^2
-  {"op": "ls_hessian", "name": ..., "fobs": <.npy>, "weights": <.npy>,
-   "k": K, "seed": s, "eta": {"site": A, "u_iso": A^2, "u_aniso": A^2, "occ": 1}}
-      Hutchinson estimate (spec 7.2) of the Hessian of the LS target
-      T = sum w (|Fobs| - |F|)^2: diagonal, per-atom 3x3 site blocks and 6x6
-      U_cart blocks, from K pairs of gradients at x +- eta*z
+  {"op": "sumsq", "name": ..., "dtarget": <.npy>, "k": K, "seed": s, "blocks": false}
+      mean over K sign-flipped dT/dF of g_i^2, the estimate of sum_k t_ki^2;
+      with blocks also the per-atom 3x3 site and 6x6 U_cart means of g g^T
   {"op": "per_hkl", "name": ..., "dtarget_value": [re, im]}
       site derivatives for each reflection alone, dT/dF = dtarget_value
   {"op": "timing", "name": ..., "what": "f_calc"|"gradients",
@@ -36,7 +32,6 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import metrics  # noqa: E402
 import structures  # noqa: E402
 
 import pydiscamb  # noqa: E402
@@ -57,26 +52,6 @@ def pack(derivatives):
         "adp_sizes": np.array([p.size for p in adp_parts], dtype=np.int32),
         "occ": np.array([d.occupancy_derivatives for d in derivatives], dtype=float),
     }
-
-
-def perturbed(xrs, delta: dict):
-    from cctbx import adptbx
-
-    out = xrs.deep_copy_scatterers()
-    uc = out.unit_cell()
-    sites = np.array(out.sites_cart()) + delta["site"]
-    out.set_sites_cart(flex.vec3_double([tuple(s) for s in sites]))
-    k = 0
-    for i, sc in enumerate(out.scatterers()):
-        if sc.flags.use_u_aniso():
-            u_cart = np.array(adptbx.u_star_as_u_cart(uc, sc.u_star)) + delta["adp"][k : k + 6]
-            sc.u_star = adptbx.u_cart_as_u_star(uc, tuple(u_cart))
-            k += 6
-        else:
-            sc.u_iso += delta["adp"][k]
-            k += 1
-        sc.occupancy += delta["occ"][i]
-    return out
 
 
 def main(job_file: str, out_file: str) -> None:
@@ -136,48 +111,14 @@ def main(job_file: str, out_file: str) -> None:
                 signs = rng.choice((-1.0, 1.0), size=dtarget.size)
                 _, g = gradients(dtarget * signs)
                 sq = {k: g[k] ** 2 for k in ("site", "adp", "occ")}
+                if op.get("blocks"):
+                    sq["site_blocks"] = g["site"][:, :, None] * g["site"][:, None, :]
+                    starts = np.concatenate([[0], np.cumsum(g["adp_sizes"])[:-1]])
+                    u = np.array([g["adp"][s : s + 6] for s, n in zip(starts, g["adp_sizes"]) if n == 6])
+                    sq["u_blocks"] = u[:, :, None] * u[:, None, :] if u.size else np.zeros((0, 6, 6))
                 acc = sq if acc is None else {k: acc[k] + sq[k] for k in acc}
             for key, value in acc.items():
                 arrays[f"{name}.{key}"] = value / op["k"]
-        elif kind == "ls_hessian":
-            fobs = np.load(op["fobs"]).real
-            weights = np.load(op["weights"]).real
-            rng = np.random.default_rng(op["seed"])
-            eta = op["eta"]
-            iso = [sc.flags.use_u_iso() for sc in current.scatterers()]
-            n = len(iso)
-            eta_adp = np.concatenate([[eta["u_iso"]] if i else [eta["u_aniso"]] * 6 for i in iso])
-            diag = {"site": np.zeros((n, 3)), "adp": np.zeros(eta_adp.size), "occ": np.zeros(n)}
-            site_blocks = np.zeros((n, 3, 3))
-            aniso_starts = np.concatenate([[0], np.cumsum([1 if i else 6 for i in iso])[:-1]])
-            aniso_starts = aniso_starts[[not i for i in iso]]
-            u_blocks = np.zeros((aniso_starts.size, 6, 6))
-            origin = current
-            for _ in range(op["k"]):
-                z = {
-                    "site": rng.choice((-1.0, 1.0), size=(n, 3)),
-                    "adp": rng.choice((-1.0, 1.0), size=eta_adp.size),
-                    "occ": rng.choice((-1.0, 1.0), size=n),
-                }
-                steps = {"site": eta["site"] * z["site"], "adp": eta_adp * z["adp"], "occ": eta["occ"] * z["occ"]}
-                half_diff = None
-                for sign in (1.0, -1.0):
-                    current = perturbed(origin, {k: sign * v for k, v in steps.items()})
-                    _, g = gradients(metrics.ls_dtarget(f_calc(), fobs, weights))
-                    g = {k: sign * 0.5 * g[k] for k in ("site", "adp", "occ")}
-                    half_diff = g if half_diff is None else {k: half_diff[k] + g[k] for k in g}
-                diag["site"] += z["site"] * half_diff["site"] / eta["site"]
-                diag["adp"] += z["adp"] * half_diff["adp"] / eta_adp
-                diag["occ"] += z["occ"] * half_diff["occ"] / eta["occ"]
-                site_blocks += half_diff["site"][:, :, None] * z["site"][:, None, :] / eta["site"]
-                for b, s in enumerate(aniso_starts):
-                    u_blocks[b] += np.outer(half_diff["adp"][s : s + 6], z["adp"][s : s + 6]) / eta["u_aniso"]
-            current = origin
-            wrapper.update_structure(current)
-            for key, value in diag.items():
-                arrays[f"{name}.{key}"] = value / op["k"]
-            arrays[f"{name}.site_blocks"] = site_blocks / op["k"]
-            arrays[f"{name}.u_blocks"] = u_blocks / op["k"]
         elif kind == "per_hkl":
             dtarget = complex(*op["dtarget_value"])
             fs, sites = [], []
