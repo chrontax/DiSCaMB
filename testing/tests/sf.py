@@ -96,7 +96,9 @@ class Model:
         )
 
     def with_update(self, name: str, modified, **kwargs) -> "Model":
-        return Model(name, self.base, self.table, self.bank, structures.to_payload(modified), {**self.kwargs, **kwargs})
+        # update_structure demands an identical cell; keep the base's exact values
+        payload = {**structures.to_payload(modified), "unit_cell": self.base["unit_cell"], "hall": self.base["hall"]}
+        return Model(name, self.base, self.table, self.bank, payload, {**self.kwargs, **kwargs})
 
     def xrs(self):
         return structures.from_payload(self.update or self.base, self.table)
@@ -139,8 +141,9 @@ class Calculator:
     ) -> Result:
         """Run ``ops`` (see sf_worker.py) on ``model`` with ``variant``.
 
-        ``arrays`` maps names used in the ops' ``dtarget`` fields to complex
-        arrays. ``cache`` defaults to True for the reference build."""
+        ``arrays`` maps names to complex arrays; an op field whose value is
+        one of those names receives the array's file. ``cache`` defaults to
+        True for the reference build."""
         arrays = arrays or {}
         hkl = np.ascontiguousarray(hkl, dtype=np.int32)
         kwargs = {**variant.kwargs(), **model.kwargs}
@@ -172,9 +175,10 @@ class Calculator:
             np.save(job_dir / f"{name}.npy", np.asarray(value, dtype=complex))
         job_ops = []
         for op in ops:
-            op = dict(op)
-            if "dtarget" in op:
-                op["dtarget"] = str(job_dir / f"{op['dtarget']}.npy")
+            op = {
+                k: str(job_dir / f"{v}.npy") if isinstance(v, str) and v in arrays else v
+                for k, v in op.items()
+            }
             job_ops.append(op)
         job = {
             "structure": str(job_dir / "structure.json"),

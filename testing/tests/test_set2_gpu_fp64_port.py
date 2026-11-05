@@ -97,7 +97,10 @@ def compare(calc, source_dir, case) -> dict:
             "worst": metrics.worst(hkl, e, d=1 / np.sqrt(np.array(xrs.unit_cell().d_star_sq(_mi(hkl))))),
             "gradients": {
                 name: metrics.gradient_report(
-                    gpu.gradient(name), ref.gradient(name), sumsq_g if name == "all" else None
+                    gpu.gradient(name),
+                    ref.gradient(name),
+                    sumsq_g if name == "all" else None,
+                    special=xrs.special_position_indices(),
                 )
                 for name in SELECTION_NAMES
             },

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 
 import numpy as np
 
@@ -10,6 +10,7 @@ U_FP64 = 2.0**-53
 U_FP32 = 2.0**-24
 
 GRADIENT_GROUPS = ("site", "u_iso", "u_aniso", "occ")
+CONSTRAINED = 1e-9
 
 
 def sum_f_squared(xrs, hkl: np.ndarray, table: str, grid_points: int = 4096) -> np.ndarray:
@@ -93,6 +94,26 @@ def gradient_groups(g: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
     }
 
 
+def special_position_mask(adp_sizes: np.ndarray, special: Sequence[int]) -> Dict[str, np.ndarray]:
+    """Per gradient group, True for the components of atoms on special positions."""
+    special = set(int(i) for i in special)
+    on = [i in special for i in range(len(adp_sizes))]
+    return {
+        "site": np.repeat(on, 3),
+        "u_iso": np.array([s for s, n in zip(on, adp_sizes) if n == 1], dtype=bool),
+        "u_aniso": np.repeat([s for s, n in zip(on, adp_sizes) if n == 6], 6).astype(bool),
+        "occ": np.zeros(len(on), dtype=bool),
+    }
+
+
+def free_components(scale: np.ndarray, special: Optional[np.ndarray]) -> np.ndarray:
+    """False where site symmetry fixes a component: on a special position and
+    with a zero (up to rounding) scale."""
+    if special is None or not special.any():
+        return np.ones(scale.size, dtype=bool)
+    return ~special | (scale > CONSTRAINED * scale.max())
+
+
 def r_g(test: np.ndarray, ref: np.ndarray) -> float:
     norm = np.linalg.norm(ref)
     return float(np.linalg.norm(test - ref) / norm) if norm else float(np.linalg.norm(test))
@@ -109,12 +130,14 @@ def gradient_report(
     ref: Dict[str, np.ndarray],
     sumsq: Optional[Dict[str, np.ndarray]] = None,
     u: float = U_FP64,
+    special: Sequence[int] = (),
 ) -> dict:
     """r_g and max|dg|/max|g| globally and per group; delta'_i (spec 7.2) when
     the sum_k t_ki^2 estimate is given."""
     t, r = gradient_groups(test), gradient_groups(ref)
     out = {"all": {"r_g": r_g(np.concatenate(list(t.values())), np.concatenate(list(r.values())))}}
     s = gradient_groups(sumsq) if sumsq is not None else None
+    fixed = special_position_mask(ref["adp_sizes"], special)
     for name in GRADIENT_GROUPS:
         if r[name].size == 0:
             continue
@@ -125,7 +148,10 @@ def gradient_report(
             "max_dg_over_max_g": max_ratio(t[name], r[name]),
         }
         if s is not None:
-            entry["delta_prime"] = summary(diff / (u * np.sqrt(s[name])))
+            scale = np.sqrt(s[name])
+            free = free_components(scale, fixed[name])
+            entry["delta_prime"] = summary(diff[free] / (u * scale[free]))
+            entry["delta_prime"]["constrained_skipped"] = int((~free).sum())
         out[name] = entry
     allt = np.concatenate(list(t.values()))
     allr = np.concatenate(list(r.values()))
