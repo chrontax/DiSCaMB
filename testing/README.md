@@ -6,8 +6,9 @@ backend decides how pyDiSCaMB is built, once per image:
 - `cpu`: native build with the system compiler, no SYCL toolchain. Always
   available, runs anywhere.
 - `cuda`: SYCL build with DPC++ for NVIDIA GPUs. It runs Engine4 (`CPU_v4`) on
-  the GPU and, from the same build, the CPU engines (`CPU` = Engine3), so CPU vs
-  GPU comparisons happen inside this container.
+  the GPU. Next to it the image builds a reference build with the system
+  compiler, `SYCL=OFF` and OpenMP, which provides the CPU-FP64 reference
+  (`CPU` = Engine3), so CPU vs GPU comparisons happen inside this container.
 - `hip`: the same for AMD GPUs through DPC++'s HIP adapter (ROCm 7.2 runtime).
   HIP code is compiled ahead of time; `test-linux.sh` reads the host's GPU
   architectures from `/sys/class/kfd` and passes them as
@@ -20,7 +21,20 @@ backend decides how pyDiSCaMB is built, once per image:
   Arc B-series has native FP64.
 
 Tests that need the SYCL build carry `@pytest.mark.sycl` and are skipped on
-`cpu`.
+`cpu`. Tests marked `veryslow` (large structures, full timing protocols) run
+only with `--run-veryslow`.
+
+The tests follow the mixed-precision test plan in sets, one per step of the
+plan that has tests:
+
+| Set | Plan step | File |
+|---|---|---|
+| 1 | 1, preparation | `tests/test_set1_preparation.py` |
+| 2 | 2, current GPU-FP64 port | `tests/test_set2_gpu_fp64_port.py` |
+| 3 | 3, C++ unit tests of GPU-MIX | none yet (needs GPU-MIX) |
+| 4 | 4, minimal plan | `tests/test_set4_minimal_plan.py` (GPU-FP64 stands in for GPU-MIX) |
+| 5 | 6, optimal plan | `tests/test_set5_optimal_plan.py` |
+| 6 | 7, performance | `tests/test_set6_performance.py` |
 
 Only dedicated GPUs are supported, see [Limitations](#limitations). Inside WSL2
 the tests run without docker, see [Running (WSL2)](#running-wsl2).
@@ -32,6 +46,8 @@ lib/discamb/testing/test-linux.sh                 # every detected backend x eve
 lib/discamb/testing/test-linux.sh -s ubuntu       # one system
 lib/discamb/testing/test-linux.sh -b cuda         # skip the cpu (native) build
 lib/discamb/testing/test-linux.sh -- -k memory    # extra pytest arguments
+lib/discamb/testing/test-linux.sh -- test_set2_gpu_fp64_port.py   # one set
+lib/discamb/testing/test-linux.sh -- --run-veryslow               # include veryslow tests
 lib/discamb/testing/test-linux.sh --git           # test git sources instead of the local tree
 lib/discamb/testing/test-linux.sh -d              # also show progress, image builds, setup
 ```
@@ -40,7 +56,13 @@ By default the console shows only pytest output (one line per test, with what
 the test prints streamed live and every line prefixed with `[<test name>]`),
 errors and the final summary. Everything else is always saved: `image-build.log`,
 `setup.log` (source copy, build, device check), `build.log` (pip/CMake output)
-and `run.log` per `<system>-<backend>`; `-d` prints it live as well.
+and `run.log` per `<system>-<backend>`; `-d` prints it live as well. Each test
+also writes its measurements to `<test module>/<test name>.json` there.
+
+CPU-FP64 reference results are cached in `testing/cache/<system>-<backend>/`
+(`-c` to move it), keyed by the job and a hash of the sources the reference
+build depends on, so they are recomputed only after a change to those sources.
+The performance tests keep their baseline (`perf-baseline.json`) there too.
 
 Host requirements: docker, plus for the `cuda` backend the NVIDIA driver and
 NVIDIA Container Toolkit registered with docker, either as the `nvidia` runtime
@@ -139,9 +161,15 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   `test-wsl.sh` runs it natively with `WORK_DIR`, `RESULTS_DIR` and
   `SOURCE_DIR` set (defaults: the container's `/work`, `/results`, `/src`).
 - `images/common/env-exec cmd...` runs a command in the `discamb` environment.
-- `tests/conftest.py` provides fixtures for tests: `run_in_env(script)` runs
-  Python in the test environment (timed); also `backend`, `build`, `system`,
-  `results_dir`, `source_dir`, and the `sycl` marker.
+- `tests/conftest.py` provides fixtures for tests: `run_in_env(script,
+  build="test"|"ref")` runs Python in the test or reference build (timed);
+  `calc` runs structure-factor jobs (`tests/sf.py`), `report(dict)` saves a
+  test's measurements; also `backend`, `build`, `system`, `results_dir`,
+  `source_dir`, `cache_dir`, `build_dirs`, and the `sycl` and `veryslow` markers.
+- `tests/sf.py` runs `tests/workloads/sf_worker.py` (F, target gradients,
+  timings) in either build and caches reference results; `tests/structures.py`
+  and `tests/models.py` build the test-plan structures (T0, M1-M3, tyrosine in
+  the 11 space groups), `tests/metrics.py` holds e(h), r_g and delta'.
 - `tests/tools.py` holds diagnostics importable from tests. `GpuMemoryProfiler`
   samples GPU memory every 10 ms from the source of the detected backend
   (`cuda` -> `nvidia-smi --query-gpu=memory.used --loop-ms=10`; `hip` ->
