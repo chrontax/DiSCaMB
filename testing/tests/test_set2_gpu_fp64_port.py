@@ -141,6 +141,13 @@ def test_g1_m2_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
     ops = [{"op": "gradients", "name": "all", "dtarget": "dt"}]
     ref = calc.run(CPU_FP64, model, hkl, ops, {"dt": dtarget})
     gpu = calc.run(GPU_FP64, model, hkl, ops, {"dt": dtarget})
+    sumsq = calc.run(
+        GPU_FP64, model, hkl,
+        [{"op": "sumsq", "name": "s", "dtarget": "dt", "k": SUMSQ_K, "seed": models.SEED}],
+        {"dt": dtarget}, cache=True,
+    )
+    sumsq_g = {k: sumsq[f"s.{k}"] for k in ("site", "adp", "occ")}
+    sumsq_g["adp_sizes"] = ref["all.adp_sizes"]
     denom = metrics.sum_f_squared(xrs, hkl, model.table)
     e = metrics.e_h(gpu["all.f"], ref["all.f"], denom)
     n2 = len(hkl) - len(sample)
@@ -152,8 +159,8 @@ def test_g1_m2_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
         "e_h_sample": metrics.summary(e[n2:]),
         "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
         "worst": metrics.worst(hkl, e),
-        "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all")),
-        "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s},
+        "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all"), sumsq_g),
+        "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s, "sumsq_k20": sumsq.wall_s},
     }
     report(r)
     assert metrics.all_finite(*gpu.arrays.values())

@@ -2,11 +2,10 @@
 spec section 9 (M-a to M-o).
 
 They are the acceptance criteria of GPU-MIX, applied to every variant in
-CANDIDATES against CPU-FP64. GPU-MIX is not implemented yet, so the only
-candidate is GPU-FP64: it runs the whole pipeline (synthetic data, both model
-states, the Hessian estimate, binning, LL) and must pass with a wide margin.
-When GPU-MIX exists, add its Variant to CANDIDATES; delta' uses u of FP32
-because the criteria are defined for the mixed variant.
+CANDIDATES against CPU-FP64: GPU-MIX, and GPU-FP64, which runs the same
+pipeline (synthetic data, both model states, the Hessian estimate, binning,
+LL) and must pass with a wide margin. delta' uses u of FP32 for both because
+the criteria are defined for the mixed variant.
 
 M-a, M-b and M-c (the GPU-FP64 port, regression and convention tests) are
 sets 1 and 2; NaN/Inf is also checked here. Thresholds are the estimates of
@@ -21,11 +20,11 @@ import pytest
 import metrics
 import models
 import structures
-from sf import CPU_FP64, GPU_FP64, Model, random_dtarget
+from sf import CPU_FP64, GPU_FP64, GPU_MIX, Model, random_dtarget
 
 pytestmark = pytest.mark.sycl
 
-CANDIDATES = (GPU_FP64,)
+CANDIDATES = (GPU_FP64, GPU_MIX)
 U_CRITERIA = metrics.U_FP32
 
 E_TOL = {"median": 5e-7, "p99": 2e-6, "max": 1e-5}
@@ -63,13 +62,24 @@ def case_id(case) -> str:
     return "-".join(p.replace(" ", "").replace(":", "") for p in case)
 
 
+# M2 (6IPU in P1, the 2 A set plus a 0.4 A block sample): hours of CPU-FP64
+# reference and 60 GPU-FP64 calls for the sum t^2 and Hessian estimates
+SLOW_CASES = [("M2", "P1", "xray")]
+
 PARAMS = [
     pytest.param(case, cand, id=f"{case_id(case)}-{cand.name}") for case in CASES for cand in CANDIDATES
+] + [
+    pytest.param(case, cand, id=f"{case_id(case)}-{cand.name}", marks=pytest.mark.veryslow)
+    for case in SLOW_CASES for cand in CANDIDATES
 ]
 
 
 def _start(case, source_dir):
     kind, a, table = case
+    if kind == "M2":
+        model = models.m2(source_dir, table)
+        hkl = np.concatenate([structures.miller_indices(model.xrs(), models.M2_D_MIN), models.m2_sample_hkl(model)])
+        return model, hkl.astype(np.int32)
     if kind == "M1":
         model = models.m1(source_dir, table, bank=a)
         xrs = model.xrs()
@@ -348,7 +358,9 @@ def _iam_f(xrs, hkl, table):
     xrs.scattering_type_registry(table=table)
     ms = miller.set(xrs.crystal_symmetry(), flex.miller_index([tuple(map(int, h)) for h in hkl]),
                     anomalous_flag=True)
-    return np.array(ms.structure_factors_from_scatterers(xrs, algorithm="direct").f_calc().data())
+    # direct summation, except for M2 size (87k atoms x 650k reflections)
+    algorithm = "direct" if xrs.scatterers().size() * len(hkl) < 1e10 else "fft"
+    return np.array(ms.structure_factors_from_scatterers(xrs, algorithm=algorithm).f_calc().data())
 
 
 @pytest.mark.parametrize("case,candidate", PARAMS)
