@@ -31,10 +31,10 @@ plan that has tests:
 |---|---|---|
 | 1 | 1, preparation | `tests/test_set1_preparation.py` |
 | 2 | 2, current GPU-FP64 port | `tests/test_set2_gpu_fp64_port.py` |
-| 3 | 3, C++ unit tests of GPU-MIX | none yet (needs GPU-MIX) |
-| 4 | 4, minimal plan | `tests/test_set4_minimal_plan.py` (GPU-FP64 stands in for GPU-MIX) |
-| 5 | 6, optimal plan | `tests/test_set5_optimal_plan.py` |
-| 6 | 7, performance | `tests/test_set6_performance.py` |
+| 3 | 3, unit tests of GPU-MIX | `tests/test_set3_gpu_mix_units.py` (end to end, one piece of the kernel per test) |
+| 4 | 4, minimal plan | `tests/test_set4_minimal_plan.py` (GPU-MIX and GPU-FP64) |
+| 5 | 6, optimal plan | `tests/test_set5_optimal_plan.py` (structures, edge cases), `tests/test_set5_optimal_plan_accuracy.py` (O5-O8, full binning) |
+| 6 | 7, performance | `tests/test_set6_performance.py` (PERF, PS1-PS9, MS1-MS2) |
 
 Only dedicated GPUs are supported, see [Limitations](#limitations). Inside WSL2
 the tests run without docker, see [Running (WSL2)](#running-wsl2).
@@ -50,6 +50,7 @@ lib/discamb/testing/test-linux.sh -- test_set2_gpu_fp64_port.py   # one set
 lib/discamb/testing/test-linux.sh -- --run-veryslow               # include veryslow tests
 lib/discamb/testing/test-linux.sh --git           # test git sources instead of the local tree
 lib/discamb/testing/test-linux.sh -d              # also show progress, image builds, setup
+lib/discamb/testing/test-linux.sh --gpu-counters  # CAP_SYS_ADMIN for Nsight Compute (test_ps7)
 ```
 
 By default the console shows only pytest output (one line per test, with what
@@ -168,8 +169,11 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   `source_dir`, `cache_dir`, `build_dirs`, and the `sycl` and `veryslow` markers.
 - `tests/sf.py` runs `tests/workloads/sf_worker.py` (F, target gradients,
   timings) in either build and caches reference results; `tests/structures.py`
-  and `tests/models.py` build the test-plan structures (T0, M1-M3, tyrosine in
-  the 11 space groups), `tests/metrics.py` holds e(h), r_g and delta'.
+  and `tests/models.py` build the test-plan structures (T0, T1, T4, T7, M1-M3,
+  tyrosine in the 11 space groups, single-atom probes, dispersed tyrosines),
+  `tests/metrics.py` holds e(h), r_g and delta'. Set 6 profiles with Nsight
+  Systems (`nsys`, in the cuda images) and Nsight Compute (`ncu`, needs
+  `--gpu-counters`).
 - `tests/tools.py` holds diagnostics importable from tests. `GpuMemoryProfiler`
   samples GPU memory every 10 ms from the source of the detected backend
   (`cuda` -> `nvidia-smi --query-gpu=memory.used --loop-ms=10`; `hip` ->
