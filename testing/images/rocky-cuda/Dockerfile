@@ -25,6 +25,9 @@ RUN /opt/discamb-testing/install-toolchain.sh "$DPCPP_URL" "$DPCPP_ROOT"
 COPY common/provision.sh common/environment.yml /opt/discamb-testing/
 RUN /opt/discamb-testing/provision.sh
 
+# The nsys report importer of the CUDA image needs libdw (set 6 profiling).
+RUN dnf install -y elfutils-libs && dnf clean all
+
 COPY common/env-exec common/run-tests.sh /opt/discamb-testing/
 WORKDIR /work
 ENTRYPOINT ["/opt/discamb-testing/run-tests.sh"]

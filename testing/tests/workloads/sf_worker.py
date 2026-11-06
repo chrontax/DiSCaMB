@@ -13,8 +13,9 @@ operations run in order on one wrapper:
   {"op": "sumsq", "name": ..., "dtarget": <.npy>, "k": K, "seed": s, "blocks": false}
       mean over K sign-flipped dT/dF of g_i^2, the estimate of sum_k t_ki^2;
       with blocks also the per-atom 3x3 site and 6x6 U_cart means of g g^T
-  {"op": "per_hkl", "name": ..., "dtarget_value": [re, im]}
-      site derivatives for each reflection alone, dT/dF = dtarget_value
+  {"op": "per_hkl", "name": ..., "dtarget_value": [re, im], "select": [s, a, o]}
+      derivatives for each reflection alone, dT/dF = dtarget_value; select
+      defaults to sites only, adp is saved as an (n_hkl, n_adp) array
   {"op": "timing", "name": ..., "what": "f_calc"|"gradients",
    "dtarget": <.npy>, "select": [...], "repeats": n}   wall times of n calls
 
@@ -121,15 +122,21 @@ def main(job_file: str, out_file: str) -> None:
                 arrays[f"{name}.{key}"] = value / op["k"]
         elif kind == "per_hkl":
             dtarget = complex(*op["dtarget_value"])
-            fs, sites = [], []
+            select = tuple(op.get("select", (True, False, False)))
+            fs, per = [], {"site": [], "adp": [], "occ": []}
             for h in hkl:
                 wrapper.set_indices(flex.miller_index([tuple(map(int, h))]))
-                f, g = gradients([dtarget], (True, False, False))
+                f, g = gradients([dtarget], select)
                 fs.append(f[0])
-                sites.append(g["site"])
+                for key in per:
+                    per[key].append(g[key])
             wrapper.set_indices(flex.miller_index([tuple(map(int, h)) for h in hkl]))
             arrays[f"{name}.f"] = np.array(fs)
-            arrays[f"{name}.site"] = np.stack(sites)
+            arrays[f"{name}.site"] = np.stack(per["site"])
+            if "select" in op:
+                arrays[f"{name}.adp"] = np.stack(per["adp"])
+                arrays[f"{name}.occ"] = np.stack(per["occ"])
+                arrays[f"{name}.adp_sizes"] = g["adp_sizes"]
         elif kind == "timing":
             dtarget = np.load(op["dtarget"]) if op.get("dtarget") else None
             times = []

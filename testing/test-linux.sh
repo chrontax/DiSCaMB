@@ -30,6 +30,8 @@ Options:
                           honours PYDISCAMB_REPO, PYDISCAMB_REF, DISCAMB_REPO, DISCAMB_REF
   -d, --debug             also show progress, image builds and container setup
                           (always saved under the output directory)
+      --gpu-counters      give GPU containers CAP_SYS_ADMIN so Nsight Compute can
+                          read the GPU performance counters (test_ps7)
   -h, --help              show this help
 EOF
 }
@@ -157,6 +159,7 @@ PYDISCAMB_DIR="$SCRIPT_DIR/../../.."
 OUTPUT_DIR="$SCRIPT_DIR/results/$(date +%Y%m%d-%H%M%S)"
 CACHE_DIR="$SCRIPT_DIR/cache"
 SOURCE_MODE=local
+GPU_COUNTERS=0
 pytest_args=()
 
 while [ $# -gt 0 ]; do
@@ -168,6 +171,7 @@ while [ $# -gt 0 ]; do
         -c|--cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
         -g|--git) SOURCE_MODE=git; shift ;;
         -d|--debug) DEBUG=1; shift ;;
+        --gpu-counters) GPU_COUNTERS=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; pytest_args=("$@"); break ;;
         *) usage >&2; die "unknown option: $1" ;;
@@ -276,6 +280,9 @@ for backend in "${backends[@]}"; do
             -v "$result_dir:/results"
             -v "$CACHE_DIR/$tag:/cache")
         mkdir -p "$CACHE_DIR/$tag"
+        if [ "$GPU_COUNTERS" = 1 ] && [ "$backend" != cpu ]; then
+            run_args+=(--cap-add=SYS_ADMIN)
+        fi
         if [ "$SOURCE_MODE" = local ]; then
             run_args+=(-v "$PYDISCAMB_DIR:/src:ro")
         else

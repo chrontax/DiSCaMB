@@ -2,7 +2,8 @@
 
 A ``Variant`` is one of the compared calculations (spec 4.1): CPU-FP64 runs
 Engine3 from the reference build (SYCL=OFF, OpenMP), GPU-FP64 runs Engine4
-(``CPU_v4``) from the SYCL build. ``Calculator.run`` writes the job files,
+(``CPU_v4``) from the SYCL build and GPU-MIX the same engine with
+``precision: mixed``. ``Calculator.run`` writes the job files,
 runs ``workloads/sf_worker.py`` in the variant's build and returns the arrays.
 Reference-build results are cached by content (spec 5.1) under the cache
 directory; the key includes a fingerprint of the sources that build depends on.
@@ -10,6 +11,7 @@ directory; the key includes a fingerprint of the sources that build depends on.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -17,7 +19,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Literal, Optional, Sequence
+from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -63,13 +65,28 @@ class Variant:
     build: Literal["ref", "test"]
     engine: str
     n_cores: int = 1
+    precision: str = "double"
+    # further Engine4 kwargs (radial, tile_size, radial_grid)
+    options: Tuple[Tuple[str, object], ...] = ()
 
     def kwargs(self) -> dict:
-        return {"engine": self.engine, "algorithm": "macromol", "n_cores": self.n_cores}
+        kwargs = {"engine": self.engine, "algorithm": "macromol", "n_cores": self.n_cores}
+        if self.precision != "double":
+            kwargs["precision"] = self.precision
+        kwargs.update(dict(self.options))
+        return kwargs
+
+    def with_options(self, name: str, **options) -> "Variant":
+        merged = {**dict(self.options), **options}
+        return dataclasses.replace(self, name=name, options=tuple(sorted(merged.items())))
 
 
 CPU_FP64 = Variant("CPU-FP64", "ref", "CPU")
 GPU_FP64 = Variant("GPU-FP64", "test", "CPU_v4")
+GPU_MIX = Variant("GPU-MIX", "test", "CPU_v4", precision="mixed")
+# GPU-MIX with radial functions in FP64 once per reflection instead of tables
+GPU_MIX_RADIAL_FP64 = GPU_MIX.with_options("GPU-MIX-radial-fp64", radial="fp64")
+INTERMEDIATE = Variant("intermediate", "test", "CPU_v4", precision="intermediate")
 
 
 @dataclass
