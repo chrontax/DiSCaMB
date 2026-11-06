@@ -376,6 +376,12 @@ void HansenCoppensStructureFactorCalculator::setCalculationMode(
     }
 }
 
+void HansenCoppensStructureFactorCalculator::setEngine4Settings(
+    const sf_engine_data_types::Engine4Settings &settings)
+{
+    mEngine4Settings = settings;
+}
+
 void HansenCoppensStructureFactorCalculator::set_anomalous_dispersion_per_atom(
     const vector<complex<double> >& anomalous_dispersion)
 {
@@ -443,6 +449,7 @@ void HansenCoppensStructureFactorCalculator::calculateStructureFactorsAndDerivat
 #ifdef TAAM_WITH_GPU_IMP_26
 
         HansenCoppens_SF_Engine4 engine;
+        engine.setSettings(mEngine4Settings);
 
         engine.calculateSF(mUnitCell, mWfnParameters, mTypeParameters, mAtomToWfnTypeMap, mAtomToAtomTypeMap, mAtomicPositions,
             mAtomic_displacement_parameters, mAtomicOccupancy, mAnomalousDispersionPerAtom, mAtomicMultiplicityWeights,

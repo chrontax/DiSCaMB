@@ -1,5 +1,6 @@
 #include "discamb/Scattering/TaamSfCalculator.h"
 
+#include "discamb/BasicUtilities/on_error.h"
 #include "discamb/BasicUtilities/string_utilities.h"
 #include "discamb/IO/MATTS_BankReader.h"
 #include "discamb/Scattering/disordered_structure_fragments.h"
@@ -34,6 +35,30 @@ namespace discamb {
         frozen_lcs = data.value("frozen lcs", false);
         algorithm = data.value("algorithm", "standard");
         engine = data.value("engine", engine);
+        // run-time variant of engine CPU_v4 (Engine4) in a SYCL build
+        using Engine4Settings = sf_engine_data_types::Engine4Settings;
+        const string precision = data.value("precision", string("double"));
+        if (precision == "double")
+            engine4.precision = Engine4Settings::Precision::fp64;
+        else if (precision == "mixed")
+            engine4.precision = Engine4Settings::Precision::mixed;
+        else if (precision == "intermediate")
+            engine4.precision = Engine4Settings::Precision::intermediate;
+        else
+            on_error::throwException("unknown precision '" + precision + "', expected double, mixed or intermediate", __FILE__, __LINE__);
+        const string radial = data.value("radial", string("table"));
+        if (radial == "table")
+            engine4.radial = Engine4Settings::Radial::table;
+        else if (radial == "fp64")
+            engine4.radial = Engine4Settings::Radial::fp64;
+        else
+            on_error::throwException("unknown radial '" + radial + "', expected table or fp64", __FILE__, __LINE__);
+        engine4.tileSize = data.value("tile size", engine4.tileSize);
+        if (engine4.tileSize < 1)
+            on_error::throwException("tile size must be at least 1", __FILE__, __LINE__);
+        engine4.radialGridSize = data.value("radial grid", engine4.radialGridSize);
+        if (engine4.radialGridSize < 16)
+            on_error::throwException("radial grid must have at least 16 points", __FILE__, __LINE__);
         def_val_symm = data.value("def-val symmetry", false);
         if(data.find("macromolecular structural information") != data.end())
             macromolecularInfo.set(data["macromolecular structural information"]);
@@ -264,7 +289,7 @@ namespace discamb {
         else
         {
             //cout << "use HcAtomBankStructureFactorCalculator" << endl;
-            mImplementation = make_shared<HcAtomBankStructureFactorCalculator>(
+            auto impl = make_shared<HcAtomBankStructureFactorCalculator>(
                 crystal,
                 settings.atomTypes,
                 settings.parameters,
@@ -284,6 +309,8 @@ namespace discamb {
                 settings.algorithm,
                 settings.def_val_symm,
                 settings.engine);
+            impl->setEngine4Settings(settings.engine4);
+            mImplementation = impl;
         }
     }
 

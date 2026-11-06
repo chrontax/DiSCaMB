@@ -30,9 +30,11 @@
 #include <array>
 #include <ctime>
 #include <iostream>
+#include <map>
 #include <numeric>
 #include <sycl/sycl.hpp>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "sycl/access/access.hpp"
@@ -323,6 +325,11 @@ double densityNormalizedSycl(const sycl::vec<REAL, 3> &normalizedVector3D,
 HansenCoppens_SF_Engine4::HansenCoppens_SF_Engine4() { mUseIAM = false; }
 
 HansenCoppens_SF_Engine4::~HansenCoppens_SF_Engine4() {}
+
+void HansenCoppens_SF_Engine4::setSettings(
+    const sf_engine_data_types::Engine4Settings &settings) {
+    mSettings = settings;
+}
 
 inline void HansenCoppens_SF_Engine4::add_contribution_to_occupancy_derivative(
     REAL &occupancy_derivative, const complex<REAL> &dTarget_dF,
@@ -1134,6 +1141,1694 @@ void printComplex(const std::complex<T> &c, const std::string &name) {
     std::cout << name << " = " << c.real() << " + " << c.imag() << "i\n";
 }
 
+#ifdef SYCL
+// -----------------------------------------------------------------------------
+// SYCL implementations of calculateSF. calculateSF does the host preprocessing
+// shared with the OpenMP path and hands its results over in SyclInputs.
+// -----------------------------------------------------------------------------
+
+template <typename R, bool TABLE>
+class Engine4RebuiltKernel;
+
+namespace engine4_sycl {
+
+struct SyclInputs {
+    const std::vector<sf_engine_data_types::HC_WfnParam> &wfnParams;
+    const std::vector<sf_engine_data_types::HC_TypeParam> &typeParams;
+    const std::vector<int> &atom_to_wfn_map;
+    const std::vector<int> &atom_to_type_map;
+    const std::vector<Vector3<REAL>> &atomicPositions;
+    const std::vector<std::vector<REAL>> &atomic_displacement_parameters;
+    const std::vector<REAL> &atomic_occupancy;
+    const std::vector<std::complex<REAL>> &anomalous_dispersion;
+    const std::vector<REAL> &atomic_multiplicity_factor;
+    const std::vector<Matrix3<REAL>> &local_coordinate_systems;
+    const std::vector<sf_engine_data_types::SymmetryOperation> &symOps;
+    const std::vector<Vector3i> &hkl_indices;
+    const std::vector<std::complex<REAL>> &dTarget_df;
+    DerivativesSelector derivativesSwitch;
+    bool electron;
+    const std::vector<int> &atomic_numbers;
+    int trueNAtoms;
+    int hklCount;
+    int nAtoms;
+    int nSymOps;
+    int symOpMultCount;
+    int symOpOffsetCount;
+    int wfnCount;
+    const std::vector<int> &usedAtomIndices;
+    const std::vector<Matrix3<REAL>> &symOpMults;
+    const std::vector<int> &symOpToMult;
+    const std::vector<Vector3<REAL>> &symOpOffsets;
+    const std::vector<int> &symOpToOffset;
+    const std::vector<std::vector<Vector3d>> &r_atom_rot;
+    const std::vector<std::vector<Matrix3<REAL>>> &rotatedUs;
+    const ReciprocalLatticeUnitCell &recUnitCell;
+    const std::vector<int> &usedWfns;
+    const std::vector<int> &usedTypes;
+    const std::vector<std::array<int, 2>> &usedWfnTypeCombo;
+    const std::vector<int> &atomToUsedWfnTypeCombo;
+    const std::vector<std::vector<std::complex<REAL>>> &N;
+    const std::vector<int> &typeMaxL;
+    const std::vector<REAL> &electronF000;
+};
+
+// GPU-FP64: the FP64 kernel, one work-item per reflection, gradients
+// accumulated with FP64 atomics for every (reflection, atom)
+void calculateSF_sycl_fp64(
+    const SyclInputs &in, std::vector<std::complex<REAL>> &f,
+    std::vector<TargetFunctionAtomicParamDerivatives> &dTarget_dparam) {
+    const auto &wfnParams = in.wfnParams;
+    const auto &typeParams = in.typeParams;
+    const auto &atom_to_wfn_map = in.atom_to_wfn_map;
+    const auto &atom_to_type_map = in.atom_to_type_map;
+    const auto &atomic_displacement_parameters =
+        in.atomic_displacement_parameters;
+    const auto &atomic_occupancy = in.atomic_occupancy;
+    const auto &anomalous_dispersion = in.anomalous_dispersion;
+    const auto &atomic_multiplicity_factor = in.atomic_multiplicity_factor;
+    const auto &local_coordinate_systems = in.local_coordinate_systems;
+    const auto &hkl_indices = in.hkl_indices;
+    const auto &dTarget_df = in.dTarget_df;
+    const DerivativesSelector derivativesSwitch = in.derivativesSwitch;
+    const bool electron = in.electron;
+    const auto &atomic_numbers = in.atomic_numbers;
+    const int trueNAtoms = in.trueNAtoms;
+    const int hklCount = in.hklCount;
+    const int nAtoms = in.nAtoms;
+    const int nSymOps = in.nSymOps;
+    const int symOpMultCount = in.symOpMultCount;
+    const int symOpOffsetCount = in.symOpOffsetCount;
+    const int wfnCount = in.wfnCount;
+    const auto &usedAtomIndices = in.usedAtomIndices;
+    const auto &symOpMults = in.symOpMults;
+    const auto &symOpToMult = in.symOpToMult;
+    const auto &symOpOffsets = in.symOpOffsets;
+    const auto &symOpToOffset = in.symOpToOffset;
+    const auto &r_atom_rot = in.r_atom_rot;
+    const auto &rotatedUs = in.rotatedUs;
+    const auto &recUnitCell = in.recUnitCell;
+    const auto &usedWfns = in.usedWfns;
+    const auto &usedTypes = in.usedTypes;
+    const auto &usedWfnTypeCombo = in.usedWfnTypeCombo;
+    const auto &atomToUsedWfnTypeCombo = in.atomToUsedWfnTypeCombo;
+    const auto &N = in.N;
+
+    sycl::queue queue;
+
+#define Vector3_to_vec(type, vector) \
+    ([vector]() {                    \
+        sycl::vec<type, 3> tmp;      \
+        tmp[0] = vector.x;           \
+        tmp[1] = vector.y;           \
+        tmp[2] = vector.z;           \
+        return tmp;                  \
+    }())
+
+#define vector_of_Vector3_to_buffer(type, value, name_prefix)              \
+    auto name_prefix##_buf = [&]() {                                       \
+        std::vector<sycl::vec<type, 3>> name_prefix##_vec(value.size());   \
+        for (size_t i = 0; i < value.size(); ++i) {                        \
+            Vector3<type> vec = value[i];                                  \
+            name_prefix##_vec[i] = Vector3_to_vec(type, vec);              \
+        }                                                                  \
+        return sycl::buffer<sycl::vec<type, 3>>(name_prefix##_vec.begin(), \
+                                                name_prefix##_vec.end());  \
+    }();
+
+#define vector_of_objects_to_buffer_of_values_for_property(  \
+    type, list, prop, name_prefix)                           \
+    auto name_prefix##_buf = [&]() {                         \
+        std::vector<type> name_prefix##_vec;                 \
+        name_prefix##_vec.reserve(list.size());              \
+        for (const auto &item : list) {                      \
+            name_prefix##_vec.push_back(item.prop);          \
+        }                                                    \
+        return sycl::buffer<type>(name_prefix##_vec.begin(), \
+                                  name_prefix##_vec.end());  \
+    }();
+
+#define flattened(list)                                              \
+    ([list]() {                                                      \
+        std::remove_reference<decltype(list)>::type::value_type tmp; \
+        for (auto &vec : list)                                       \
+            for (auto &el : vec) tmp.push_back(el);                  \
+        return tmp;                                                  \
+    }())
+
+#define offsets(list)                  \
+    ([list]() {                        \
+        std::vector<int> offsets;      \
+        int offset = 0;                \
+        for (auto &vec : list) {       \
+            offsets.push_back(offset); \
+            offset += vec.size();      \
+        }                              \
+        return offsets;                \
+    }())
+
+#define vecvec_to_buffers(list, buf_name_prefix)                         \
+    auto buf_name_prefix##_value_buf = [&]() {                           \
+        auto buf_name_prefix##_tmp = flattened(list);                    \
+        return sycl::buffer<std::remove_reference<                       \
+            decltype(list)>::type::value_type::value_type>(              \
+            buf_name_prefix##_tmp.begin(), buf_name_prefix##_tmp.end()); \
+    }();                                                                 \
+    auto buf_name_prefix##_offset_buf = [&]() {                          \
+        std::vector<int> buf_name_prefix##_offset_tmp = offsets(list);   \
+        return sycl::buffer<int>(buf_name_prefix##_offset_tmp.begin(),   \
+                                 buf_name_prefix##_offset_tmp.end());    \
+    }();
+
+#define vector_times_matrix(vector, col0, col1, col2)  \
+    ([vector, col0, col1, col2]() {                    \
+        decltype(vector) tmp(0);                       \
+        decltype(vector) tmp2 = vector * col0;         \
+        for (int i = 0; i < 3; ++i) tmp[0] += tmp2[i]; \
+        tmp2 = vector * col1;                          \
+        for (int i = 0; i < 3; ++i) tmp[1] += tmp2[i]; \
+        tmp2 = vector * col2;                          \
+        for (int i = 0; i < 3; ++i) tmp[2] += tmp2[i]; \
+        return tmp;                                    \
+    }())
+
+#define vec_of_matrix_to_columns(list)                             \
+    ([list]() {                                                    \
+        std::array<std::vector<sycl::vec<REAL, 3>>, 3> res;        \
+        for (auto matrix : list)                                   \
+            for (int i = 0; i < 3; ++i) {                          \
+                sycl::vec<REAL, 3> tmp;                            \
+                for (int j = 0; j < 3; ++j) tmp[j] = matrix(j, i); \
+                res[i].push_back(tmp);                             \
+            }                                                      \
+        return res;                                                \
+    }())
+
+#define vec_of_matrix_to_column_buffers(list, buf_name_prefix)               \
+    auto [buf_name_prefix##_column0_buf,                                     \
+          buf_name_prefix##_column1_buf,                                     \
+          buf_name_prefix##_column2_buf] = [&]() {                           \
+        auto buf_name_prefix##_tmp = vec_of_matrix_to_columns(list);         \
+        using buffer_type = sycl::buffer<sycl::vec<REAL, 3>>;                \
+        return std::make_tuple(buffer_type(buf_name_prefix##_tmp[0].begin(), \
+                                           buf_name_prefix##_tmp[0].end()),  \
+                               buffer_type(buf_name_prefix##_tmp[1].begin(), \
+                                           buf_name_prefix##_tmp[1].end()),  \
+                               buffer_type(buf_name_prefix##_tmp[2].begin(), \
+                                           buf_name_prefix##_tmp[2].end())); \
+    }();
+
+    sycl::range<1> job_num(hklCount);
+
+    vector_of_Vector3_to_buffer(int, hkl_indices, hkl);
+
+    sycl::buffer<std::complex<REAL>> f_buf(hklCount);
+    // per atom type: highest l with a non-zero population, capped by the
+    // wavefunction (as in Engine3); -1 for spherical (HC-IAM) types
+    const std::vector<int> &typeMaxL = in.typeMaxL;
+    sycl::buffer<int> type_max_l_buf(typeMaxL);
+
+    // used atoms ordered by (spherical, wfn, combo): spherical and multipolar
+    // atoms do not mix within a stretch of the atom loop, and the kernel
+    // recomputes the core and valence form factors only when they change
+    auto atom_order_buf = [&]() {
+        std::vector<int> order(nAtoms);
+        std::iota(order.begin(), order.end(), 0);
+        const auto key = [&](int atom) {
+            const int combo = atomToUsedWfnTypeCombo[atom];
+            const bool spherical =
+                typeMaxL[atom_to_type_map[usedAtomIndices[atom]]] < 0;
+            return std::make_tuple(
+                !spherical, usedWfnTypeCombo[combo][0], combo);
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return key(a) < key(b);
+        });
+        return sycl::buffer<int>(order.begin(), order.end());
+    }();
+
+    // symOp indices grouped by rotation; rotation m owns
+    // multSymOps[multSymOpStart[m] .. multSymOpStart[m + 1])
+    std::vector<int> multSymOpStart(symOpMultCount + 1, 0);
+    for (int symOpIdx = 0; symOpIdx < nSymOps; symOpIdx++)
+        multSymOpStart[symOpToMult[symOpIdx] + 1]++;
+    for (int m = 0; m < symOpMultCount; m++)
+        multSymOpStart[m + 1] += multSymOpStart[m];
+    std::vector<int> multSymOps(nSymOps);
+    {
+        std::vector<int> next(multSymOpStart.begin(), multSymOpStart.end() - 1);
+        for (int symOpIdx = 0; symOpIdx < nSymOps; symOpIdx++)
+            multSymOps[next[symOpToMult[symOpIdx]]++] = symOpIdx;
+    }
+    sycl::buffer<int> mult_sym_ops_buf(multSymOps);
+    sycl::buffer<int> mult_sym_op_start_buf(multSymOpStart);
+    sycl::buffer<std::array<int, 2>> used_wfn_type_combo_buf(usedWfnTypeCombo);
+    vector_of_objects_to_buffer_of_values_for_property(
+        REAL, typeParams, kappa_spherical, type_kappa_spherical);
+    vector_of_objects_to_buffer_of_values_for_property(
+        REAL, typeParams, p_val, type_p_val);
+    vector_of_objects_to_buffer_of_values_for_property(
+        REAL, typeParams, kappa_def_valence, type_kappa_def_valence);
+    vector_of_objects_to_buffer_of_values_for_property(
+        REAL, wfnParams, def_valence_exp, wfn_def_valence_exp);
+    sycl::buffer<int> atom_to_used_wfn_type_combo_buf(atomToUsedWfnTypeCombo);
+    sycl::buffer<REAL> atomic_occupancy_buf(atomic_occupancy);
+    sycl::buffer<REAL> atomic_multiplicity_factor_buf(
+        atomic_multiplicity_factor);
+    sycl::buffer<int> used_atom_indices_buf(usedAtomIndices);
+    sycl::buffer<int> used_wfns_buf(usedWfns);
+    sycl::buffer<int> used_types_buf(usedTypes);
+    sycl::buffer<int> atom_to_wfn_map_buf(atom_to_wfn_map);
+    sycl::buffer<int> atom_to_type_map_buf(atom_to_type_map);
+    sycl::buffer<int> sym_op_to_offset_buf(symOpToOffset);
+
+    // p_lm of type t flattened; row l holds 2l+1 values, so rows 0..l-1 take
+    // l*l entries and (l, m) is at typePlmOffsets[t] + l * l + (m + l)
+    std::vector<REAL> typePlm;
+    std::vector<int> typePlmOffsets;
+    typePlmOffsets.reserve(typeParams.size());
+    for (const auto &type : typeParams) {
+        typePlmOffsets.push_back(typePlm.size());
+        for (int l = 0; l < type.p_lm.size(); l++) {
+            if (type.p_lm[l].size() != 2 * l + 1)
+                on_error::throwException(
+                    string("p_lm[l] must have 2l+1 elements"),
+                    __FILE__,
+                    __LINE__);
+            typePlm.insert(
+                typePlm.end(), type.p_lm[l].begin(), type.p_lm[l].end());
+        }
+    }
+    sycl::buffer<REAL> type_p_lm_buf(typePlm);
+    sycl::buffer<int> type_p_lm_offsets_buf(typePlmOffsets);
+
+    vecvec_to_buffers(atomic_displacement_parameters,
+                      atomic_displacement_parameters);
+    size_t atomic_displacement_parameter_count =
+        atomic_displacement_parameters_value_buf.size();
+    size_t atomic_displacement_parameters_size =
+        atomic_displacement_parameters.size();
+
+    vecvec_to_buffers(N, n);
+
+    vec_of_matrix_to_column_buffers(symOpMults, sym_op_mults);
+    vec_of_matrix_to_column_buffers(local_coordinate_systems,
+                                    local_coordinate_systems);
+
+    // [atom][symOpMult][xyz]
+    auto r_atom_rot_buf = [&]() {
+        std::vector<REAL> values;
+        values.reserve(size_t(nAtoms) * symOpMultCount * 3);
+        for (const auto &perAtom : r_atom_rot)
+            for (const auto &r : perAtom)
+                for (int k = 0; k < 3; ++k) values.push_back(r[k]);
+        return sycl::buffer<REAL>(values.begin(), values.end());
+    }();
+
+    // [symOpOffset][xyz]
+    auto sym_op_offsets_buf = [&]() {
+        std::vector<REAL> values;
+        values.reserve(size_t(symOpOffsetCount) * 3);
+        for (const auto &t : symOpOffsets)
+            for (int k = 0; k < 3; ++k) values.push_back(t[k]);
+        return sycl::buffer<REAL>(values.begin(), values.end());
+    }();
+
+    // [atom][symOpMult][U00, U11, U22, U01, U02, U12], zero for iso atoms
+    auto rotated_us_buf = [&]() {
+        std::vector<REAL> values(size_t(nAtoms) * symOpMultCount * 6, 0.0);
+        for (int atom = 0; atom < nAtoms; ++atom) {
+            for (int m = 0; m < (int)rotatedUs[atom].size(); ++m) {
+                const auto &u = rotatedUs[atom][m];
+                REAL *dst = &values[(size_t(atom) * symOpMultCount + m) * 6];
+                dst[0] = u(0, 0);
+                dst[1] = u(1, 1);
+                dst[2] = u(2, 2);
+                dst[3] = u(0, 1);
+                dst[4] = u(0, 2);
+                dst[5] = u(1, 2);
+            }
+        }
+        return sycl::buffer<REAL>(values.begin(), values.end());
+    }();
+
+    Matrix3d f2c = recUnitCell.getFractionalToCartesianMatrix();
+    sycl::vec<REAL, 3> f2c_0;
+    for (int i = 0; i < 3; ++i) f2c_0[i] = f2c(0, i);
+    sycl::vec<REAL, 3> f2c_1;
+    for (int i = 0; i < 3; ++i) f2c_1[i] = f2c(1, i);
+    sycl::vec<REAL, 3> f2c_2;
+    for (int i = 0; i < 3; ++i) f2c_2[i] = f2c(2, i);
+
+    // vector_of_objects_to_buffer_of_values_for_property(
+    //     REAL, dTarget_dparam, occupancy_derivatives, occupancy_derivatives);
+
+    // Wfn params
+    struct wfn_param_meta {
+        uint32_t core_coeff_off;
+        uint32_t core_coeff_sz;
+
+        uint32_t core_exp_off;
+        uint32_t core_exp_sz;
+
+        uint32_t core_pow_off;
+        uint32_t core_pow_sz;
+
+        uint32_t valence_coeff_off;
+        uint32_t valence_coeff_sz;
+
+        uint32_t valence_exp_off;
+        uint32_t valence_exp_sz;
+
+        uint32_t valence_pow_off;
+        uint32_t valence_pow_sz;
+
+        uint32_t def_valence_pow_off;
+        uint32_t def_valence_pow_sz;
+    };
+
+    std::vector<wfn_param_meta> wfn_param_metas;
+    std::vector<REAL> core_coeffs;
+    std::vector<REAL> core_exps;
+    std::vector<int> core_pows;
+    std::vector<REAL> valence_coeffs;
+    std::vector<REAL> valence_exps;
+    std::vector<int> valence_pows;
+    std::vector<int> def_valence_pows;
+    std::vector<std::complex<REAL>> anomalous_scatterings;
+
+    for (uint32_t i = 0; i < wfnCount; i++) {
+        wfn_param_meta meta{};
+        const auto &wfn = wfnParams[usedWfns[i]];
+
+        anomalous_scatterings.push_back(wfn.anomalous_scattering);
+
+#define PROCESS_PARAM(name)                    \
+    uint32_t name##_sz = wfn.name.size();      \
+    meta.name##_sz = name##_sz;                \
+    meta.name##_off = name##s.size();          \
+    for (uint32_t j = 0; j < name##_sz; j++) { \
+        name##s.push_back(wfn.name[j]);        \
+    }
+
+        PROCESS_PARAM(core_coeff);
+        PROCESS_PARAM(core_exp);
+        PROCESS_PARAM(core_pow);
+        PROCESS_PARAM(valence_coeff);
+        PROCESS_PARAM(valence_exp);
+        PROCESS_PARAM(valence_pow);
+        PROCESS_PARAM(def_valence_pow);
+
+#undef PROCESS_PARAM
+        wfn_param_metas.push_back(meta);
+    }
+
+    constexpr auto make_buffer = [](auto values) {
+        using value_type = typename decltype(values)::value_type;
+        return sycl::buffer<value_type>(values.begin(), values.end());
+    };
+
+    auto wfn_param_metas_buff = make_buffer(std::move(wfn_param_metas));
+    auto core_coeffs_buff = make_buffer(std::move(core_coeffs));
+    auto core_exps_buff = make_buffer(std::move(core_exps));
+    auto core_pows_buff = make_buffer(std::move(core_pows));
+    auto valence_coeffs_buff = make_buffer(std::move(valence_coeffs));
+    auto valence_exps_buff = make_buffer(std::move(valence_exps));
+    auto valence_pows_buff = make_buffer(std::move(valence_pows));
+    auto def_valence_pows_buff = make_buffer(std::move(def_valence_pows));
+    auto anomalous_scatterings_buff =
+        make_buffer(std::move(anomalous_scatterings));
+
+    auto atomic_position_derivatives_buf = [&]() {
+        std::vector<sycl::vec<REAL, 3>> atomic_position_derivatives_vec(
+            dTarget_dparam.size(), sycl::vec{0., 0., 0.});
+        return sycl::buffer<sycl::vec<REAL, 3>>(
+            atomic_position_derivatives_vec.begin(),
+            atomic_position_derivatives_vec.end());
+    }();
+
+    auto adp_derivatives_buf = [&]() {
+        std::vector<std::array<REAL, 6>> adp_derivatives_vec(
+            dTarget_dparam.size(), std::array{0., 0., 0., 0., 0., 0.});
+        return sycl::buffer<std::array<REAL, 6>>(adp_derivatives_vec.begin(),
+                                                 adp_derivatives_vec.end());
+    }();
+
+    auto occupancy_derivatives_buf = [&]() {
+        std::vector<REAL> occupancy_derivatives_vec(dTarget_dparam.size(), 0);
+        return sycl::buffer<REAL>(occupancy_derivatives_vec.begin(),
+                                  occupancy_derivatives_vec.end());
+    }();
+
+    sycl::buffer<std::complex<REAL>> dtarget_df_buf(dTarget_df);
+    sycl::buffer<std::complex<REAL>> anomalous_dispersion_buf(
+        anomalous_dispersion);
+    const bool anomalous_dispersion_empty = anomalous_dispersion.empty();
+
+    // per atom (all atoms): Z and electron form factor at h = 0, used by the
+    // Mott-Bethe conversion when electron scattering is on
+    std::vector<REAL> atomicNumbersReal(trueNAtoms, 0.0);
+    std::vector<REAL> electronF000(trueNAtoms, 0.0);
+    if (electron) {
+        electronF000 = in.electronF000;
+        for (int i = 0; i < trueNAtoms; i++)
+            atomicNumbersReal[i] = atomic_numbers[i];
+    }
+    sycl::buffer<REAL> atomic_numbers_buf(atomicNumbersReal);
+    sycl::buffer<REAL> electron_f000_buf(electronF000);
+
+    queue.submit([&](sycl::handler &cgh) {
+        sycl::accessor f_ax(f_buf, cgh, sycl::write_only);
+        sycl::accessor atom_order_ax(atom_order_buf, cgh, sycl::read_only);
+        sycl::accessor mult_sym_ops_ax(mult_sym_ops_buf, cgh, sycl::read_only);
+        sycl::accessor mult_sym_op_start_ax(
+            mult_sym_op_start_buf, cgh, sycl::read_only);
+        sycl::accessor hkl_ax(hkl_buf, cgh, sycl::read_only);
+        sycl::accessor used_wfn_type_combo_ax(
+            used_wfn_type_combo_buf, cgh, sycl::read_only);
+        sycl::accessor type_kappa_spherical_ax(
+            type_kappa_spherical_buf, cgh, sycl::read_only);
+        sycl::accessor type_p_val_ax(type_p_val_buf, cgh, sycl::read_only);
+        sycl::accessor type_kappa_def_valence_ax(
+            type_kappa_def_valence_buf, cgh, sycl::read_only);
+        sycl::accessor wfn_def_valence_exp_ax(
+            wfn_def_valence_exp_buf, cgh, sycl::read_only);
+        sycl::accessor atom_to_used_wfn_type_combo_ax(
+            atom_to_used_wfn_type_combo_buf, cgh, sycl::read_only);
+        sycl::accessor atomic_occupancy_ax(
+            atomic_occupancy_buf, cgh, sycl::read_only);
+        sycl::accessor atomic_multiplicity_factor_ax(
+            atomic_multiplicity_factor_buf, cgh, sycl::read_only);
+        sycl::accessor used_atom_indices_ax(
+            used_atom_indices_buf, cgh, sycl::read_only);
+        sycl::accessor used_wfns_ax(used_wfns_buf, cgh, sycl::read_only);
+        sycl::accessor used_types_ax(used_types_buf, cgh, sycl::read_only);
+        sycl::accessor atomic_displacement_parameters_value_ax(
+            atomic_displacement_parameters_value_buf, cgh, sycl::read_only);
+        sycl::accessor atomic_displacement_parameters_offset_ax(
+            atomic_displacement_parameters_offset_buf, cgh, sycl::read_only);
+        sycl::accessor atom_to_wfn_map_ax(
+            atom_to_wfn_map_buf, cgh, sycl::read_only);
+        sycl::accessor atom_to_type_map_ax(
+            atom_to_type_map_buf, cgh, sycl::read_only);
+        sycl::accessor n_value_ax(n_value_buf, cgh, sycl::read_only);
+        sycl::accessor n_offset_ax(n_offset_buf, cgh, sycl::read_only);
+        sycl::accessor sym_op_mults_column0_ax(
+            sym_op_mults_column0_buf, cgh, sycl::read_only);
+        sycl::accessor sym_op_mults_column1_ax(
+            sym_op_mults_column1_buf, cgh, sycl::read_only);
+        sycl::accessor sym_op_mults_column2_ax(
+            sym_op_mults_column2_buf, cgh, sycl::read_only);
+        sycl::accessor local_coordinate_systems_column0_ax(
+            local_coordinate_systems_column0_buf, cgh, sycl::read_only);
+        sycl::accessor local_coordinate_systems_column1_ax(
+            local_coordinate_systems_column1_buf, cgh, sycl::read_only);
+        sycl::accessor local_coordinate_systems_column2_ax(
+            local_coordinate_systems_column2_buf, cgh, sycl::read_only);
+        sycl::accessor sym_op_to_offset_ax(
+            sym_op_to_offset_buf, cgh, sycl::read_only);
+        sycl::accessor r_atom_rot_ax(r_atom_rot_buf, cgh, sycl::read_only);
+        sycl::accessor sym_op_offsets_ax(
+            sym_op_offsets_buf, cgh, sycl::read_only);
+        sycl::accessor rotated_us_ax(rotated_us_buf, cgh, sycl::read_only);
+        sycl::accessor type_max_l_ax(type_max_l_buf, cgh, sycl::read_only);
+        sycl::accessor anomalous_scattering_ax(
+            anomalous_scatterings_buff, cgh, sycl::read_only);
+        sycl::accessor atomic_position_derivatives_ax(
+            atomic_position_derivatives_buf, cgh, sycl::read_write);
+        sycl::accessor adp_derivatives_ax(
+            adp_derivatives_buf, cgh, sycl::read_write);
+        sycl::accessor occupancy_derivatives_ax(
+            occupancy_derivatives_buf, cgh, sycl::read_write);
+        sycl::accessor dtarget_df_ax(dtarget_df_buf, cgh, sycl::read_only);
+        sycl::accessor anomalous_dispersion_ax(
+            anomalous_dispersion_buf, cgh, sycl::read_only);
+        sycl::accessor atomic_numbers_ax(
+            atomic_numbers_buf, cgh, sycl::read_only);
+        sycl::accessor electron_f000_ax(
+            electron_f000_buf, cgh, sycl::read_only);
+
+        sycl::accessor type_p_lm_ax(type_p_lm_buf, cgh, sycl::read_only);
+        sycl::accessor type_p_lm_offsets_ax(
+            type_p_lm_offsets_buf, cgh, sycl::read_only);
+
+        // Wfn params
+        sycl::accessor wfn_param_metas_ax(
+            wfn_param_metas_buff, cgh, sycl::read_only);
+        sycl::accessor core_coeffs_ax(core_coeffs_buff, cgh, sycl::read_only);
+        sycl::accessor core_exps_ax(core_exps_buff, cgh, sycl::read_only);
+        sycl::accessor core_pows_ax(core_pows_buff, cgh, sycl::read_only);
+        sycl::accessor valence_coeffs_ax(
+            valence_coeffs_buff, cgh, sycl::read_only);
+        sycl::accessor valence_exps_ax(valence_exps_buff, cgh, sycl::read_only);
+        sycl::accessor valence_pows_ax(valence_pows_buff, cgh, sycl::read_only);
+        sycl::accessor def_valence_pows_ax(
+            def_valence_pows_buff, cgh, sycl::read_only);
+
+        cgh.parallel_for<class calculate_sf>(job_num, [=](sycl::id<1> job_id) {
+            size_t id = job_id.get(0);
+
+            sycl::vec<int, 3> hkl = hkl_ax[id];
+
+            std::complex<REAL> f_acc = 0;
+
+            sycl::vec<REAL, 3> cartesian_h(0);
+            sycl::vec<REAL, 3> hkl_real{hkl[0], hkl[1], hkl[2]};
+            sycl::vec<REAL, 3> tmp = f2c_0 * hkl_real;
+            cartesian_h[0] = tmp[0] + tmp[1] + tmp[2];
+            tmp = f2c_1 * hkl_real;
+            cartesian_h[1] = tmp[0] + tmp[1] + tmp[2];
+            tmp = f2c_2 * hkl_real;
+            cartesian_h[2] = tmp[0] + tmp[1] + tmp[2];
+
+            const REAL h_length_sq = cartesian_h[0] * cartesian_h[0] +
+                                     cartesian_h[1] * cartesian_h[1] +
+                                     cartesian_h[2] * cartesian_h[2];
+            REAL h_length = sycl::sqrt(h_length_sq);
+
+            sycl::vec<REAL, 3> h_versor = closeToZero(h_length)
+                                              ? sycl::vec<REAL, 3>{0}
+                                              : cartesian_h / h_length;
+
+            int current_wfn = -1;
+            int current_combo = -1;
+            REAL f_core = 0.0;
+            REAL val = 0.0;
+
+            for (int atom_ord = 0; atom_ord < nAtoms; ++atom_ord) {
+                const int atom_i = atom_order_ax[atom_ord];
+                const int combo_i = atom_to_used_wfn_type_combo_ax[atom_i];
+                if (combo_i != current_combo) {
+                    const auto combo = used_wfn_type_combo_ax[combo_i];
+                    const wfn_param_meta wfn_meta =
+                        wfn_param_metas_ax[combo[0]];
+                    if (combo[0] != current_wfn) {
+                        f_core = 0.0;
+                        for (int k = 0; k < wfn_meta.core_coeff_sz; k++) {
+                            REAL core_coeff_k =
+                                core_coeffs_ax[wfn_meta.core_coeff_off + k];
+                            REAL core_pow_k =
+                                core_pows_ax[wfn_meta.core_pow_off + k];
+                            REAL core_exp_k =
+                                core_exps_ax[wfn_meta.core_exp_off + k];
+                            // TODO find out why pow+2 in all gFunction pow
+                            f_core +=
+                                core_coeff_k *
+                                gFunction_sycl(
+                                    0, core_pow_k + 2, h_length, core_exp_k);
+                        }
+                        f_core *= four_pi;
+                        current_wfn = combo[0];
+                    }
+
+                    const auto type_i = used_types_ax[combo[1]];
+                    const auto h = h_length / type_kappa_spherical_ax[type_i];
+                    val = 0.0;
+                    for (int k = 0; k < wfn_meta.valence_coeff_sz; k++) {
+                        REAL valence_pow_k =
+                            valence_pows_ax[wfn_meta.valence_pow_off + k];
+                        REAL valence_exp_k =
+                            valence_exps_ax[wfn_meta.valence_exp_off + k];
+                        REAL valence_coeff_k =
+                            valence_coeffs_ax[wfn_meta.valence_coeff_off + k];
+                        val += valence_coeff_k *
+                               gFunction_sycl(
+                                   0, valence_pow_k + 2, h, valence_exp_k);
+                    }
+                    val *= type_p_val_ax[type_i] * four_pi;
+                    current_combo = combo_i;
+                }
+
+                std::complex<REAL> perAtomF = 0.0;
+
+                bool iso = (used_atom_indices_ax[atom_i] + 1 ==
+                                    atomic_displacement_parameters_size
+                                ? atomic_displacement_parameter_count
+                                : atomic_displacement_parameters_offset_ax
+                                      [used_atom_indices_ax[atom_i] + 1]) -
+                               atomic_displacement_parameters_offset_ax
+                                   [used_atom_indices_ax[atom_i]] ==
+                           1;
+                const int wfn_i =
+                    atom_to_wfn_map_ax[used_atom_indices_ax[atom_i]];
+
+                const auto anomalous =
+                    anomalous_dispersion_empty
+
+                        ? anomalous_scattering_ax
+                              [used_wfn_type_combo_ax[combo_i][0]]
+                        : anomalous_dispersion_ax[used_atom_indices_ax[atom_i]];
+
+                std::array<std::complex<REAL>, 6> d_adp_p;
+                std::array<std::complex<REAL>, 3> d_xyz_p;
+
+                const REAL iso_temperature_factor =
+                    iso ? sycl::exp(
+                              -atomic_displacement_parameters_value_ax
+                                  [atomic_displacement_parameters_offset_ax
+                                       [used_atom_indices_ax[atom_i]]] *
+                              h_length_sq)
+                        : 0.0;
+
+                for (int symOpIdx = 0; symOpIdx < symOpMultCount; symOpIdx++) {
+                    std::complex<REAL> symOpFMult = 0.0;
+                    const int r_off = (atom_i * symOpMultCount + symOpIdx) * 3;
+                    for (int j = mult_sym_op_start_ax[symOpIdx];
+                         j < mult_sym_op_start_ax[symOpIdx + 1];
+                         j++) {
+                        const int t_off =
+                            sym_op_to_offset_ax[mult_sym_ops_ax[j]] * 3;
+                        REAL phase_angle = 0.0;
+                        for (int k = 0; k < 3; k++)
+                            phase_angle += (r_atom_rot_ax[r_off + k] +
+                                            sym_op_offsets_ax[t_off + k]) *
+                                           cartesian_h[k];
+                        phase_angle *= two_pi;
+                        symOpFMult += std::complex<REAL>(
+                            sycl::cos(phase_angle), sycl::sin(phase_angle));
+                    }
+
+                    REAL localF = iso_temperature_factor;
+                    if (not iso) {
+                        const int u_off =
+                            (atom_i * symOpMultCount + symOpIdx) * 6;
+                        localF =
+                            sycl::exp(-(cartesian_h[0] * cartesian_h[0] *
+                                            rotated_us_ax[u_off + 0] +
+                                        cartesian_h[1] * cartesian_h[1] *
+                                            rotated_us_ax[u_off + 1] +
+                                        cartesian_h[2] * cartesian_h[2] *
+                                            rotated_us_ax[u_off + 2] +
+                                        2.0 * (cartesian_h[0] * cartesian_h[1] *
+                                                   rotated_us_ax[u_off + 3] +
+                                               cartesian_h[0] * cartesian_h[2] *
+                                                   rotated_us_ax[u_off + 4] +
+                                               cartesian_h[1] * cartesian_h[2] *
+                                                   rotated_us_ax[u_off + 5])));
+                    }
+
+                    const auto type_i =
+                        atom_to_type_map_ax[used_atom_indices_ax[atom_i]];
+
+                    // spherical (HC-IAM) types have nl = 0: no deformation
+                    // term and no local frame
+                    const int nl = type_max_l_ax[type_i] + 1;
+                    sycl::vec<REAL, 3> h(0.0);
+                    if (nl > 0) {
+                        auto sym_op_mult_col0 =
+                            sym_op_mults_column0_ax[symOpIdx];
+                        auto sym_op_mult_col1 =
+                            sym_op_mults_column1_ax[symOpIdx];
+                        auto sym_op_mult_col2 =
+                            sym_op_mults_column2_ax[symOpIdx];
+                        auto local_coordinate_system_col0 =
+                            local_coordinate_systems_column0_ax
+                                [used_atom_indices_ax[atom_i]];
+                        auto local_coordinate_system_col1 =
+                            local_coordinate_systems_column1_ax
+                                [used_atom_indices_ax[atom_i]];
+                        auto local_coordinate_system_col2 =
+                            local_coordinate_systems_column2_ax
+                                [used_atom_indices_ax[atom_i]];
+                        auto h_times_sym =
+                            vector_times_matrix(h_versor,
+                                                sym_op_mult_col0,
+                                                sym_op_mult_col1,
+                                                sym_op_mult_col2);
+                        h = vector_times_matrix(h_times_sym,
+                                                local_coordinate_system_col0,
+                                                local_coordinate_system_col1,
+                                                local_coordinate_system_col2);
+                    }
+
+                    std::complex<REAL> dval;
+                    const int used_wfn_i = used_wfn_type_combo_ax
+                        [atom_to_used_wfn_type_combo_ax[atom_i]][0];
+                    const int p_lm_off = type_p_lm_offsets_ax[type_i];
+                    for (int l = 0; l < nl; l++) {
+                        // may be ordered differently than in publication
+                        // because the publication doesn't seem to have a
+                        // consistent ordering of arguments passed to g
+                        REAL def_valence_pow_l =
+                            def_valence_pows_ax[wfn_param_metas_ax[used_wfn_i]
+                                                    .def_valence_pow_off +
+                                                l];
+                        const REAL multPerL = gFunction_sycl(
+                            l,
+                            def_valence_pow_l + 2,
+                            h_length / type_kappa_def_valence_ax[type_i],
+                            wfn_def_valence_exp_ax[wfn_i]);
+
+                        REAL sumPerM = 0.0;
+                        for (int m = -l; m <= l; m++) {
+                            sumPerM +=
+                                type_p_lm_ax[p_lm_off + l * l + (m + l)] *
+                                densityNormalizedSycl(h, l, m);
+                        }
+                        dval += n_value_ax[n_offset_ax[wfn_i] + l] *
+                                (multPerL * sumPerM);
+                    }
+
+                    // Mott-Bethe, as in Engine3; anomalous is not converted
+                    std::complex<REAL> atomic_ff = dval + f_core + val;
+                    if (electron) {
+                        const int true_atom = used_atom_indices_ax[atom_i];
+                        if (h_length < 1e-10)
+                            atomic_ff = electron_f000_ax[true_atom];
+                        else
+                            atomic_ff =
+                                0.023934 *
+                                (atomic_numbers_ax[true_atom] - atomic_ff) /
+                                (0.25 * h_length_sq);
+                    }
+                    atomic_ff += anomalous;
+
+                    perAtomF += symOpFMult * localF * atomic_ff;
+
+                    auto col0 = sym_op_mults_column0_ax[symOpIdx];
+                    auto col1 = sym_op_mults_column1_ax[symOpIdx];
+                    auto col2 = sym_op_mults_column2_ax[symOpIdx];
+                    const auto h_rot =
+                        vector_times_matrix(cartesian_h, col0, col1, col2);
+
+                    if (derivativesSwitch.d_adp and not iso) {
+                        const std::array<REAL, 6> d_adp_p_part = {
+                            h_rot[0] * h_rot[0],
+                            h_rot[1] * h_rot[1],
+                            h_rot[2] * h_rot[2],
+                            h_rot[0] * h_rot[1] * 2,
+                            h_rot[0] * h_rot[2] * 2,
+                            h_rot[1] * h_rot[2] * 2};
+                        for (int i = 0; i < 6; i++) {
+                            d_adp_p[i] += d_adp_p_part[i] * symOpFMult *
+                                          localF * atomic_ff;
+                        }
+                    }
+                    if (derivativesSwitch.d_xyz) {
+                        for (int i = 0; i < 3; i++) {
+                            d_xyz_p[i] +=
+                                h_rot[i] * symOpFMult * localF * atomic_ff;
+                        }
+                    }
+                }
+                f_acc +=
+                    perAtomF *
+                    atomic_occupancy_ax[used_atom_indices_ax[atom_i]] *
+                    atomic_multiplicity_factor_ax[used_atom_indices_ax[atom_i]];
+
+                if (derivativesSwitch.d_xyz) {
+                    for (int i = 0; i < 3; i++) {
+                        auto ref = sycl::atomic_ref<
+                            REAL,
+                            sycl::memory_order::relaxed,
+                            sycl::memory_scope_device,
+                            sycl::access::address_space::global_space>(
+                            atomic_position_derivatives_ax
+                                [used_atom_indices_ax[atom_i]][i]);
+                        ref.fetch_sub(
+                            (dtarget_df_ax[id].real() * d_xyz_p[i].imag() +
+                             dtarget_df_ax[id].imag() * d_xyz_p[i].real()) *
+                            atomic_occupancy_ax[used_atom_indices_ax[atom_i]] *
+                            atomic_multiplicity_factor_ax
+                                [used_atom_indices_ax[atom_i]] *
+                            two_pi);
+                    }
+                }
+                if (derivativesSwitch.d_adp) {
+                    if (iso) {
+                        const auto d_adp_part = perAtomF * square(h_length);
+                        auto ref = sycl::atomic_ref<
+                            REAL,
+                            sycl::memory_order::relaxed,
+                            sycl::memory_scope_device,
+                            sycl::access::address_space::global_space>(
+                            adp_derivatives_ax[used_atom_indices_ax[atom_i]]
+                                              [0]);
+                        ref.fetch_add(
+                            (d_adp_part.imag() * dtarget_df_ax[id].imag() -
+                             d_adp_part.real() * dtarget_df_ax[id].real()) *
+                            two_pi_squared *
+                            atomic_occupancy_ax[used_atom_indices_ax[atom_i]] *
+                            atomic_multiplicity_factor_ax
+                                [used_atom_indices_ax[atom_i]]);
+                    } else {
+                        for (int i = 0; i < 6; i++) {
+                            auto ref = sycl::atomic_ref<
+                                REAL,
+                                sycl::memory_order::relaxed,
+                                sycl::memory_scope_device,
+                                sycl::access::address_space::global_space>(
+                                adp_derivatives_ax[used_atom_indices_ax[atom_i]]
+                                                  [i]);
+                            ref.fetch_add(
+                                (d_adp_p[i].imag() * dtarget_df_ax[id].imag() -
+                                 d_adp_p[i].real() * dtarget_df_ax[id].real()) *
+                                two_pi_squared *
+                                atomic_occupancy_ax
+                                    [used_atom_indices_ax[atom_i]] *
+                                atomic_multiplicity_factor_ax
+                                    [used_atom_indices_ax[atom_i]]);
+                        }
+                    }
+                }
+                if (derivativesSwitch.d_occ) {
+                    const auto d_occ_part = perAtomF *
+                                            atomic_multiplicity_factor_ax
+                                                [used_atom_indices_ax[atom_i]];
+                    auto ref = sycl::atomic_ref<
+                        REAL,
+                        sycl::memory_order::relaxed,
+                        sycl::memory_scope_device,
+                        sycl::access::address_space::global_space>(
+                        occupancy_derivatives_ax[used_atom_indices_ax[atom_i]]);
+                    ref.fetch_add(d_occ_part.real() * dtarget_df_ax[id].real() -
+                                  d_occ_part.imag() * dtarget_df_ax[id].imag());
+                }
+            }
+            f_ax[id] = f_acc;
+        });
+    });
+
+    sycl::host_accessor f_ax(f_buf, sycl::read_only);
+    sycl::host_accessor adp_derivatives_ax(adp_derivatives_buf,
+                                           sycl::read_only);
+    sycl::host_accessor occupancy_derivatives_ax(occupancy_derivatives_buf,
+                                                 sycl::read_only);
+    sycl::host_accessor atomic_position_derivatives_ax(
+        atomic_position_derivatives_buf, sycl::read_only);
+
+    for (int i = 0; i < hklCount; ++i) f[i] = f_ax[i];
+    for (int i = 0; i < dTarget_dparam.size(); ++i) {
+        dTarget_dparam[i].occupancy_derivatives = occupancy_derivatives_ax[i];
+        const auto adp = adp_derivatives_ax[i];
+        for (int j = 0; j < atomic_displacement_parameters[i].size(); ++j)
+            dTarget_dparam[i].adp_derivatives[j] = adp[j];
+        for (int j = 0; j < 3; ++j)
+            dTarget_dparam[i].atomic_position_derivatives[j] =
+                atomic_position_derivatives_ax[i][j];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// GPU-MIX (R = float) and the intermediate variant (R = double): the rebuilt
+// kernel. Pair arithmetic in R; sums over atoms and over reflections are
+// accumulated in FP64. TABLE selects radial functions interpolated from tables
+// built in FP64 (true) or evaluated in FP64 once per reflection and radial set
+// (false).
+// -----------------------------------------------------------------------------
+
+// bits of the integer part of a fractional coordinate; h * x_hi is computed in
+// uint32 arithmetic, exact modulo 2^kFracBits for any Miller index
+constexpr int kFracBits = 20;
+constexpr double kFracScale = 1.0 / double(1 << kFracBits);
+// Mott-Bethe constant, as in Engine3
+constexpr double kMottBethe = 0.023934;
+// P_lm with l = 1..4 per radial set, (l, m) at l * l - 1 + l + m
+constexpr int kPlmStride = 24;
+
+template <typename R>
+struct AtomData {
+    int trueIdx;  // index in the input atom list
+    int set;      // radial set
+    int aniso;    // 1 for anisotropic ADPs
+    R uIso;       // isotropic U, premultiplied by 2 pi^2
+    R uIsoLo;     // uIso - R(uIso), for the compensated exponent
+    R occMult;    // occupancy * multiplicity factor
+    R mult;       // multiplicity factor
+    R anomRe;
+    R anomIm;
+};
+
+// fractional coordinate of a symmetry copy of an atom, reduced mod 1:
+// x = hi * 2^-kFracBits + lo
+template <typename R>
+struct PhaseData {
+    int32_t hi[3];
+    R lo[3];
+};
+
+// FP64 parameters of a radial set: wave function, atom type and, with
+// electron scattering, atomic number
+struct RadialSetParams {
+    int coreOff;
+    int coreN;
+    int valOff;
+    int valN;
+    int maxL;
+    int defPow[5];
+    double kappaSph;
+    double pVal4pi;
+    double kappaDef;
+    double zetaDef;
+    double z;
+    // 4 pi N_l times the real (even l) or imaginary (odd l) part of i^l; the
+    // l = 0 entry also carries the density-normalised P00
+    double defCoef[5];
+};
+
+struct Mat3 {
+    double m[9];  // row-major
+};
+
+// FP64 radial terms of a set at |h| = h: sph = f_core + P_val f_val + the
+// l = 0 deformation term, c[l] = defCoef[l] g_l for l = 1..maxL
+template <typename P, typename C, typename E, typename W>
+inline void radialFp64(const P &p, const C &coeff, const E &expo, const W &pows,
+                       double h, double &sph, double (&c)[5]) {
+    double core = 0.0;
+    for (int k = 0; k < p.coreN; k++)
+        core +=
+            coeff[p.coreOff + k] *
+            gFunction_sycl(0, pows[p.coreOff + k] + 2, h, expo[p.coreOff + k]);
+    double val = 0.0;
+    const double hVal = h / p.kappaSph;
+    for (int k = 0; k < p.valN; k++)
+        val +=
+            coeff[p.valOff + k] *
+            gFunction_sycl(0, pows[p.valOff + k] + 2, hVal, expo[p.valOff + k]);
+    sph = four_pi * core + p.pVal4pi * val;
+    const double hDef = h / p.kappaDef;
+    for (int l = 0; l < 5; l++) c[l] = 0.0;
+    for (int l = 0; l <= p.maxL; l++)
+        c[l] =
+            p.defCoef[l] * gFunction_sycl(l, p.defPow[l] + 2, hDef, p.zetaDef);
+    sph += c[0];
+}
+
+// electron scattering: s^2 f_e = kMottBethe (Z - f_x), for the spherical term
+// and (without Z) for the deformation terms
+inline void mottBetheTimesS2(double z, double &sph, double (&c)[5]) {
+    sph = kMottBethe * (z - sph);
+    for (int l = 1; l < 5; l++) c[l] *= -kMottBethe;
+}
+
+// s[l] = sum_m p(l, m) y_lm(x, y, z) for l = 1..maxL, where y_lm are the
+// polynomials of polynomialSycl and p already holds the density normalisation
+template <typename R, typename Acc>
+inline void multipoleSums(R x, R y, R z, int maxL, const Acc &p, size_t o,
+                          R (&s)[5]) {
+    s[1] = p[o] * y + p[o + 1] * z + p[o + 2] * x;
+    if (maxL < 2) return;
+    const R xx = x * x;
+    const R yy = y * y;
+    const R zz = z * z;
+    s[2] = p[o + 3] * x * y + p[o + 4] * y * z + p[o + 5] * (R(3) * zz - R(1)) +
+           p[o + 6] * x * z + p[o + 7] * (xx - yy);
+    if (maxL < 3) return;
+    s[3] = p[o + 8] * (R(3) * xx - yy) * y + p[o + 9] * x * y * z +
+           p[o + 10] * y * (R(5) * zz - R(1)) +
+           p[o + 11] * z * (R(5) * zz - R(3)) +
+           p[o + 12] * x * (R(5) * zz - R(1)) + p[o + 13] * (xx - yy) * z +
+           p[o + 14] * (xx - R(3) * yy) * x;
+    if (maxL < 4) return;
+    s[4] = p[o + 15] * x * y * (xx - yy) +
+           p[o + 16] * (R(3) * xx - yy) * y * z +
+           p[o + 17] * x * y * (R(7) * zz - R(1)) +
+           p[o + 18] * y * z * (R(7) * zz - R(3)) +
+           p[o + 19] * (zz * (R(35) * zz - R(30)) + R(3)) +
+           p[o + 20] * x * z * (R(7) * zz - R(3)) +
+           p[o + 21] * (xx - yy) * (R(7) * zz - R(1)) +
+           p[o + 22] * (xx - R(3) * yy) * x * z +
+           p[o + 23] * (xx * (xx - R(3) * yy) - yy * (R(3) * xx - yy));
+}
+
+template <typename Acc>
+inline void atomicAddDouble(const Acc &acc, size_t i, double value) {
+    sycl::atomic_ref<double,
+                     sycl::memory_order::relaxed,
+                     sycl::memory_scope::device,
+                     sycl::access::address_space::global_space>(acc[i])
+        .fetch_add(value);
+}
+
+// buffers may not be empty: an unused one gets a single element
+template <typename T>
+sycl::buffer<T> bufferOf(std::vector<T> &values) {
+    if (values.empty()) values.resize(1);
+    return sycl::buffer<T>(values.begin(), values.end());
+}
+
+template <typename R, bool TABLE>
+void calculateSF_sycl_rebuilt(
+    const SyclInputs &in, const sf_engine_data_types::Engine4Settings &settings,
+    std::vector<std::complex<REAL>> &f,
+    std::vector<TargetFunctionAtomicParamDerivatives> &dTarget_dparam) {
+    const int hklCount = in.hklCount;
+    if (hklCount == 0) return;
+    const int nAtoms = in.nAtoms;
+    const int nSymOps = in.nSymOps;
+    const int nMults = in.symOpMultCount;
+    const int trueNAtoms = in.trueNAtoms;
+    const bool electron = in.electron;
+    const bool dXyz = in.derivativesSwitch.d_xyz;
+    const bool dAdp = in.derivativesSwitch.d_adp;
+    const bool dOcc = in.derivativesSwitch.d_occ;
+    const bool anyDerivative = dXyz || dAdp || dOcc;
+    const int tileSize = settings.tileSize;
+    const int gridN = settings.radialGridSize;
+
+    // radial sets (wave function, type and, for electron scattering, Z); the
+    // atoms of a set are contiguous in the kernel's atom loop, so radial terms
+    // are evaluated once per (reflection, set)
+    std::vector<int> usedSet(nAtoms);
+    std::vector<std::array<int, 3>> setKeys;
+    std::vector<int> setFirstAtom;
+    {
+        std::map<std::array<int, 3>, int> setIndex;
+        for (int a = 0; a < nAtoms; a++) {
+            const int atom = in.usedAtomIndices[a];
+            const std::array<int, 3> key = {
+                in.atom_to_wfn_map[atom],
+                in.atom_to_type_map[atom],
+                electron ? in.atomic_numbers[atom] : 0};
+            auto it = setIndex.find(key);
+            if (it == setIndex.end()) {
+                it = setIndex.emplace(key, int(setKeys.size())).first;
+                setKeys.push_back(key);
+                setFirstAtom.push_back(atom);
+            }
+            usedSet[a] = it->second;
+        }
+    }
+    const int nSets = setKeys.size();
+    std::vector<int> order(nAtoms);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return usedSet[a] < usedSet[b];
+    });
+
+    std::vector<int> setMaxL(nSets);
+    std::vector<R> setPlm(size_t(nSets) * kPlmStride, R(0));
+    std::vector<R> setF000(nSets, R(0));
+    std::vector<RadialSetParams> setParams(nSets);
+    std::vector<double> termCoeff;
+    std::vector<double> termExp;
+    std::vector<int> termPow;
+    int maxLAll = 0;
+    for (int s = 0; s < nSets; s++) {
+        const auto &wfn = in.wfnParams[setKeys[s][0]];
+        const auto &type = in.typeParams[setKeys[s][1]];
+        const int maxL = in.typeMaxL[setKeys[s][1]];
+        setMaxL[s] = maxL;
+        maxLAll = std::max(maxLAll, maxL);
+        for (int l = 1; l <= maxL; l++)
+            for (int m = -l; m <= l; m++)
+                setPlm[size_t(s) * kPlmStride + l * l - 1 + l + m] =
+                    R(type.p_lm[l][l + m] *
+                      real_spherical_harmonics::densityNormalizationMultipliers
+                          [l][l + m]);
+        if (electron) setF000[s] = R(in.electronF000[setFirstAtom[s]]);
+
+        RadialSetParams &p = setParams[s];
+        p.coreOff = termCoeff.size();
+        p.coreN = wfn.core_coeff.size();
+        for (int k = 0; k < p.coreN; k++) {
+            termCoeff.push_back(wfn.core_coeff[k]);
+            termExp.push_back(wfn.core_exp[k]);
+            termPow.push_back(wfn.core_pow[k]);
+        }
+        p.valOff = termCoeff.size();
+        p.valN = wfn.valence_coeff.size();
+        for (int k = 0; k < p.valN; k++) {
+            termCoeff.push_back(wfn.valence_coeff[k]);
+            termExp.push_back(wfn.valence_exp[k]);
+            termPow.push_back(wfn.valence_pow[k]);
+        }
+        p.maxL = maxL;
+        p.kappaSph = type.kappa_spherical;
+        p.pVal4pi = type.p_val * four_pi;
+        p.kappaDef = type.kappa_def_valence;
+        p.zetaDef = wfn.def_valence_exp;
+        p.z = setKeys[s][2];
+        for (int l = 0; l < 5; l++) {
+            p.defPow[l] = 0;
+            p.defCoef[l] = 0.0;
+        }
+        const auto &n = in.N[setKeys[s][0]];
+        for (int l = 0; l <= maxL; l++) {
+            p.defPow[l] = wfn.def_valence_pow[l];
+            p.defCoef[l] = (l % 2 == 0) ? n[l].real() : n[l].imag();
+        }
+        if (maxL >= 0)
+            p.defCoef[0] *=
+                type.p_lm[0][0] *
+                real_spherical_harmonics::densityNormalizationMultipliers[0][0];
+    }
+    const int nCols = 1 + maxLAll;
+
+    const Matrix3d f2cMatrix = in.recUnitCell.getFractionalToCartesianMatrix();
+    Mat3 f2c;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) f2c.m[3 * i + j] = f2cMatrix(i, j);
+
+    // symmetry operations grouped by rotation, as in the FP64 kernel
+    std::vector<int> multStart(nMults + 1, 0);
+    for (int op = 0; op < nSymOps; op++) multStart[in.symOpToMult[op] + 1]++;
+    for (int m = 0; m < nMults; m++) multStart[m + 1] += multStart[m];
+    std::vector<int> multOps(nSymOps);
+    {
+        std::vector<int> next(multStart.begin(), multStart.end() - 1);
+        for (int op = 0; op < nSymOps; op++)
+            multOps[next[in.symOpToMult[op]]++] = op;
+    }
+    std::vector<R> multRot(size_t(nMults) * 9);
+    for (int m = 0; m < nMults; m++)
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                multRot[size_t(m) * 9 + 3 * i + j] = R(in.symOpMults[m](i, j));
+
+    std::vector<AtomData<R>> atoms(nAtoms);
+    std::vector<PhaseData<R>> phases(size_t(nAtoms) * nSymOps);
+    std::vector<R> adps(size_t(nAtoms) * nMults * 6, R(0));
+    // remainders of rounding U to R, for the compensated exponent
+    std::vector<R> adpsLo(size_t(nAtoms) * nMults * 6, R(0));
+    std::vector<R> frames(size_t(nAtoms) * nMults * 9, R(0));
+    for (int a = 0; a < nAtoms; a++) {
+        const int used = order[a];
+        const int atom = in.usedAtomIndices[used];
+        const auto &adp = in.atomic_displacement_parameters[atom];
+        const std::complex<REAL> anomalous =
+            in.anomalous_dispersion.empty()
+                ? in.wfnParams[in.atom_to_wfn_map[atom]].anomalous_scattering
+                : in.anomalous_dispersion[atom];
+        AtomData<R> &d = atoms[a];
+        d.trueIdx = atom;
+        d.set = usedSet[used];
+        d.aniso = adp.size() == 6;
+        d.uIso = adp.size() == 1 ? R(adp[0]) : R(0);
+        d.uIsoLo = adp.size() == 1 ? R(adp[0] - double(d.uIso)) : R(0);
+        d.occMult =
+            R(in.atomic_occupancy[atom] * in.atomic_multiplicity_factor[atom]);
+        d.mult = R(in.atomic_multiplicity_factor[atom]);
+        d.anomRe = R(anomalous.real());
+        d.anomIm = R(anomalous.imag());
+
+        // fractional coordinates of the symmetry copies: h_cart . y = hkl . x
+        // with x = f2c^T y, so x can be reduced mod 1
+        const Vector3<REAL> &r = in.atomicPositions[atom];
+        for (int j = 0; j < nSymOps; j++) {
+            const auto &op = in.symOps[multOps[j]];
+            const Vector3<REAL> y = op.rotation * r + op.translation;
+            PhaseData<R> &ph = phases[size_t(a) * nSymOps + j];
+            for (int k = 0; k < 3; k++) {
+                double x = f2cMatrix(0, k) * y[0] + f2cMatrix(1, k) * y[1] +
+                           f2cMatrix(2, k) * y[2];
+                x -= std::floor(x);
+                const double scaled = x * double(1 << kFracBits);
+                const double hi = std::nearbyint(scaled);
+                ph.hi[k] = int32_t(hi);
+                ph.lo[k] = R((scaled - hi) * kFracScale);
+            }
+        }
+        for (int m = 0; m < nMults; m++) {
+            if (d.aniso) {
+                const Matrix3<REAL> &u = in.rotatedUs[used][m];
+                const double values[6] = {
+                    u(0, 0), u(1, 1), u(2, 2), u(0, 1), u(0, 2), u(1, 2)};
+                const size_t o = (size_t(a) * nMults + m) * 6;
+                for (int k = 0; k < 6; k++) {
+                    adps[o + k] = R(values[k]);
+                    adpsLo[o + k] = R(values[k] - double(adps[o + k]));
+                }
+            }
+            if (setMaxL[d.set] >= 1) {
+                // local direction = (S L)^T h_versor
+                const Matrix3<REAL> frame =
+                    in.symOpMults[m] * in.local_coordinate_systems[atom];
+                R *dst = &frames[(size_t(a) * nMults + m) * 9];
+                for (int i = 0; i < 3; i++)
+                    for (int j = 0; j < 3; j++) dst[3 * i + j] = R(frame(i, j));
+            }
+        }
+    }
+
+    // radial tables on a grid uniform in |h| from 0 to past the largest |h|;
+    // every column is even in |h|, so the point below 0 mirrors point 1
+    double hMax = 0.0;
+    for (const auto &hkl : in.hkl_indices) {
+        double h2 = 0.0;
+        for (int i = 0; i < 3; i++) {
+            const double c = f2c.m[3 * i] * hkl[0] + f2c.m[3 * i + 1] * hkl[1] +
+                             f2c.m[3 * i + 2] * hkl[2];
+            h2 += c * c;
+        }
+        hMax = std::max(hMax, std::sqrt(h2));
+    }
+    const double dh = hMax > 0.0 ? hMax / (gridN - 3) : 1.0;
+    const R invDh = R(1.0 / dh);
+    std::vector<R> table;
+    if constexpr (TABLE) {
+        table.assign(size_t(nSets) * nCols * gridN, R(0));
+        for (int s = 0; s < nSets; s++) {
+            const RadialSetParams &p = setParams[s];
+            for (int j = 0; j < gridN; j++) {
+                // the first row stands for h = 0: limit at |h| = 1e-8
+                const double h = j == 0 ? 1e-8 : j * dh;
+                double sph;
+                double c[5];
+                radialFp64(p, termCoeff, termExp, termPow, h, sph, c);
+                if (electron) mottBetheTimesS2(p.z, sph, c);
+                table[size_t(s) * nCols * gridN + j] = R(sph);
+                double hl = 1.0;
+                for (int l = 1; l <= p.maxL; l++) {
+                    hl *= h;
+                    table[(size_t(s) * nCols + l) * gridN + j] = R(c[l] / hl);
+                }
+            }
+        }
+    }
+
+    std::vector<int32_t> hklFlat(size_t(hklCount) * 3);
+    for (int i = 0; i < hklCount; i++)
+        for (int k = 0; k < 3; k++)
+            hklFlat[3 * size_t(i) + k] = in.hkl_indices[i][k];
+    std::vector<double> dTarget;
+    if (anyDerivative) {
+        dTarget.resize(size_t(hklCount) * 2);
+        for (int i = 0; i < hklCount; i++) {
+            dTarget[2 * size_t(i)] = in.dTarget_df[i].real();
+            dTarget[2 * size_t(i) + 1] = in.dTarget_df[i].imag();
+        }
+    }
+    std::vector<double> dXyzSum(size_t(trueNAtoms) * 3, 0.0);
+    std::vector<double> dAdpSum(size_t(trueNAtoms) * 6, 0.0);
+    std::vector<double> dOccSum(size_t(trueNAtoms), 0.0);
+
+    auto hkl_buf = bufferOf(hklFlat);
+    auto dtarget_buf = bufferOf(dTarget);
+    auto atom_buf = bufferOf(atoms);
+    auto phase_buf = bufferOf(phases);
+    auto adp_buf = bufferOf(adps);
+    auto adp_lo_buf = bufferOf(adpsLo);
+    auto frame_buf = bufferOf(frames);
+    auto mult_start_buf = bufferOf(multStart);
+    auto mult_rot_buf = bufferOf(multRot);
+    auto set_max_l_buf = bufferOf(setMaxL);
+    auto set_plm_buf = bufferOf(setPlm);
+    auto set_f000_buf = bufferOf(setF000);
+    auto set_params_buf = bufferOf(setParams);
+    auto term_coeff_buf = bufferOf(termCoeff);
+    auto term_exp_buf = bufferOf(termExp);
+    auto term_pow_buf = bufferOf(termPow);
+    auto table_buf = bufferOf(table);
+    auto d_xyz_buf = bufferOf(dXyzSum);
+    auto d_adp_buf = bufferOf(dAdpSum);
+    auto d_occ_buf = bufferOf(dOccSum);
+    sycl::buffer<double> f_buf{sycl::range<1>(size_t(hklCount) * 2)};
+
+    sycl::queue queue;
+    constexpr size_t wgSize = 128;
+    const size_t globalSize = (size_t(hklCount) + wgSize - 1) / wgSize * wgSize;
+
+    queue.submit([&](sycl::handler &cgh) {
+        sycl::accessor hkl_ax(hkl_buf, cgh, sycl::read_only);
+        sycl::accessor dtarget_ax(dtarget_buf, cgh, sycl::read_only);
+        sycl::accessor atom_ax(atom_buf, cgh, sycl::read_only);
+        sycl::accessor phase_ax(phase_buf, cgh, sycl::read_only);
+        sycl::accessor adp_ax(adp_buf, cgh, sycl::read_only);
+        sycl::accessor adp_lo_ax(adp_lo_buf, cgh, sycl::read_only);
+        sycl::accessor frame_ax(frame_buf, cgh, sycl::read_only);
+        sycl::accessor mult_start_ax(mult_start_buf, cgh, sycl::read_only);
+        sycl::accessor mult_rot_ax(mult_rot_buf, cgh, sycl::read_only);
+        sycl::accessor set_max_l_ax(set_max_l_buf, cgh, sycl::read_only);
+        sycl::accessor set_plm_ax(set_plm_buf, cgh, sycl::read_only);
+        sycl::accessor set_f000_ax(set_f000_buf, cgh, sycl::read_only);
+        sycl::accessor set_params_ax(set_params_buf, cgh, sycl::read_only);
+        sycl::accessor term_coeff_ax(term_coeff_buf, cgh, sycl::read_only);
+        sycl::accessor term_exp_ax(term_exp_buf, cgh, sycl::read_only);
+        sycl::accessor term_pow_ax(term_pow_buf, cgh, sycl::read_only);
+        sycl::accessor table_ax(table_buf, cgh, sycl::read_only);
+        sycl::accessor f_ax(f_buf, cgh, sycl::write_only, sycl::no_init);
+        sycl::accessor d_xyz_ax(d_xyz_buf, cgh, sycl::read_write);
+        sycl::accessor d_adp_ax(d_adp_buf, cgh, sycl::read_write);
+        sycl::accessor d_occ_ax(d_occ_buf, cgh, sycl::read_write);
+
+        cgh.parallel_for<Engine4RebuiltKernel<R, TABLE>>(
+            sycl::nd_range<1>(globalSize, wgSize), [=](sycl::nd_item<1> item) {
+                const auto sg = item.get_sub_group();
+                const size_t gid = item.get_global_id(0);
+                const bool valid = gid < size_t(hklCount);
+                // padding work-items repeat the last reflection with dT/dF = 0,
+                // so that they take part in the sub-group reductions
+                const size_t id = valid ? gid : size_t(hklCount) - 1;
+                const int hh = hkl_ax[3 * id];
+                const int kk = hkl_ax[3 * id + 1];
+                const int ll = hkl_ax[3 * id + 2];
+
+                // reflection geometry in FP64, then in R
+                double hcd[3];
+                for (int i = 0; i < 3; i++)
+                    hcd[i] = f2c.m[3 * i] * hh + f2c.m[3 * i + 1] * kk +
+                             f2c.m[3 * i + 2] * ll;
+                const double h2d =
+                    hcd[0] * hcd[0] + hcd[1] * hcd[1] + hcd[2] * hcd[2];
+                const double hd = sycl::sqrt(h2d);
+                R hc[3];
+                R hv[3];
+                for (int i = 0; i < 3; i++) {
+                    hc[i] = R(hcd[i]);
+                    hv[i] = hd > 1e-12 ? R(hcd[i] / hd) : R(0);
+                }
+                const R h2 = R(h2d);
+                // |h|^2 and the products h_i h_j (off-diagonal ones doubled)
+                // as unevaluated sums hi + lo, for the exponent of the
+                // temperature factor
+                const double qd[6] = {hcd[0] * hcd[0],
+                                      hcd[1] * hcd[1],
+                                      hcd[2] * hcd[2],
+                                      2.0 * hcd[0] * hcd[1],
+                                      2.0 * hcd[0] * hcd[2],
+                                      2.0 * hcd[1] * hcd[2]};
+                R qHi[6];
+                R qLo[6];
+                for (int k = 0; k < 6; k++) {
+                    qHi[k] = R(qd[k]);
+                    qLo[k] = R(qd[k] - double(qHi[k]));
+                }
+                const R h2Lo = R(h2d - double(h2));
+                const bool at000 = electron && hd < 1e-10;
+                const double invS2 = (electron && !at000) ? 4.0 / h2d : 1.0;
+                R dtRe = R(0);
+                R dtIm = R(0);
+                if (anyDerivative && valid) {
+                    dtRe = R(dtarget_ax[2 * id]);
+                    dtIm = R(dtarget_ax[2 * id + 1]);
+                }
+
+                // Catmull-Rom points and weights depend only on |h|
+                int ti[4] = {0, 0, 0, 0};
+                R tw[4] = {R(0), R(0), R(0), R(0)};
+                R hp[5] = {R(1), R(0), R(0), R(0), R(0)};
+                if constexpr (TABLE) {
+                    const R hl = R(hd);
+                    const R x = hl * invDh;
+                    int i = int(x);
+                    i = i < 0 ? 0 : (i > gridN - 3 ? gridN - 3 : i);
+                    const R t = x - R(i);
+                    ti[0] = i == 0 ? 1 : i - 1;
+                    ti[1] = i;
+                    ti[2] = i + 1;
+                    ti[3] = i + 2;
+                    tw[0] = R(0.5) * t * (t * (R(2) - t) - R(1));
+                    tw[1] = R(0.5) * (R(2) + t * t * (R(3) * t - R(5)));
+                    tw[2] = R(0.5) * t * (R(1) + t * (R(4) - R(3) * t));
+                    tw[3] = R(0.5) * t * t * (t - R(1));
+                    hp[1] = hl;
+                    hp[2] = h2;
+                    hp[3] = h2 * hl;
+                    hp[4] = h2 * h2;
+                }
+
+                double fRe = 0.0;
+                double fIm = 0.0;
+                R tileRe = R(0);
+                R tileIm = R(0);
+                int tileN = 0;
+                int curSet = -1;
+                int maxL = -1;
+                R sph = R(0);
+                R c[5] = {R(0), R(0), R(0), R(0), R(0)};
+
+                // with derivatives, sub-groups start the atom loop at
+                // different atoms: walking it in step, they would queue their
+                // FP64 atomics on the same addresses
+                int atomStart = 0;
+                if (anyDerivative && nAtoms > 0) {
+                    const size_t sgIndex =
+                        item.get_group_linear_id() * sg.get_group_range()[0] +
+                        sg.get_group_linear_id();
+                    atomStart = int((sgIndex * 7919) % size_t(nAtoms));
+                }
+                for (int n = 0; n < nAtoms; n++) {
+                    const int a = atomStart + n < nAtoms
+                                      ? atomStart + n
+                                      : atomStart + n - nAtoms;
+                    const AtomData<R> at = atom_ax[a];
+                    if (at.set != curSet) {
+                        // radial terms, once per (reflection, radial set)
+                        curSet = at.set;
+                        maxL = set_max_l_ax[curSet];
+                        for (int l = 1; l < 5; l++) c[l] = R(0);
+                        if (at000) {
+                            sph = set_f000_ax[curSet];
+                            maxL = 0;
+                        } else if constexpr (TABLE) {
+                            const R scale = R(invS2);
+                            for (int l = 0; l <= (maxL > 0 ? maxL : 0); l++) {
+                                const size_t base =
+                                    (size_t(curSet) * nCols + l) * gridN;
+                                const R v = (tw[0] * table_ax[base + ti[0]] +
+                                             tw[1] * table_ax[base + ti[1]] +
+                                             tw[2] * table_ax[base + ti[2]] +
+                                             tw[3] * table_ax[base + ti[3]]) *
+                                            hp[l] * scale;
+                                if (l == 0)
+                                    sph = v;
+                                else
+                                    c[l] = v;
+                            }
+                        } else {
+                            double s;
+                            double cd[5];
+                            radialFp64(set_params_ax[curSet],
+                                       term_coeff_ax,
+                                       term_exp_ax,
+                                       term_pow_ax,
+                                       hd,
+                                       s,
+                                       cd);
+                            if (electron)
+                                mottBetheTimesS2(
+                                    set_params_ax[curSet].z, s, cd);
+                            sph = R(s * invS2);
+                            for (int l = 1; l <= maxL; l++)
+                                c[l] = R(cd[l] * invS2);
+                        }
+                    }
+
+                    // in FP32 a relative error u of the exponent x becomes an
+                    // error u x of exp(-x), large at high resolution; the
+                    // rounding errors of x are kept in xLo instead
+                    R tIso = R(0);
+                    if (!at.aniso) {
+                        if constexpr (std::is_same_v<R, float>) {
+                            const R x = at.uIso * h2;
+                            const R xLo = sycl::fma(at.uIso, h2, -x) +
+                                          at.uIso * h2Lo + at.uIsoLo * h2;
+                            tIso = sycl::exp(-x) * (R(1) - xLo);
+                        } else {
+                            tIso = sycl::exp(-at.uIso * h2);
+                        }
+                    }
+                    R fatRe = R(0);
+                    R fatIm = R(0);
+                    R dxRe[3] = {R(0), R(0), R(0)};
+                    R dxIm[3] = {R(0), R(0), R(0)};
+                    R daRe[6] = {R(0), R(0), R(0), R(0), R(0), R(0)};
+                    R daIm[6] = {R(0), R(0), R(0), R(0), R(0), R(0)};
+                    for (int m = 0; m < nMults; m++) {
+                        // phase factors of the operations sharing rotation m
+                        R phRe = R(0);
+                        R phIm = R(0);
+                        for (int j = mult_start_ax[m]; j < mult_start_ax[m + 1];
+                             j++) {
+                            const PhaseData<R> pd =
+                                phase_ax[size_t(a) * nSymOps + j];
+                            const uint32_t hi =
+                                uint32_t(hh) * uint32_t(pd.hi[0]) +
+                                uint32_t(kk) * uint32_t(pd.hi[1]) +
+                                uint32_t(ll) * uint32_t(pd.hi[2]);
+                            // the low kFracBits bits, sign-extended: phase of
+                            // the integer parts in cycles, in [-1/2, 1/2)
+                            const int32_t hiFrac =
+                                int32_t(hi << (32 - kFracBits)) >>
+                                (32 - kFracBits);
+                            const R t = R(hiFrac) * R(kFracScale) +
+                                        (R(hh) * pd.lo[0] + R(kk) * pd.lo[1] +
+                                         R(ll) * pd.lo[2]);
+                            phRe += sycl::cospi(R(2) * t);
+                            phIm += sycl::sinpi(R(2) * t);
+                        }
+
+                        R tf = tIso;
+                        if (at.aniso) {
+                            const size_t o = (size_t(a) * nMults + m) * 6;
+                            if constexpr (std::is_same_v<R, float>) {
+                                // compensated dot product U . q (Dot2 of
+                                // Ogita, Rump and Oishi)
+                                R x = adp_ax[o] * qHi[0];
+                                R xLo = sycl::fma(adp_ax[o], qHi[0], -x) +
+                                        adp_ax[o] * qLo[0] +
+                                        adp_lo_ax[o] * qHi[0];
+                                for (int k = 1; k < 6; k++) {
+                                    const R u = adp_ax[o + k];
+                                    const R p = u * qHi[k];
+                                    const R t = x + p;
+                                    const R z = t - x;
+                                    xLo += (x - (t - z)) + (p - z) +
+                                           sycl::fma(u, qHi[k], -p) +
+                                           u * qLo[k] +
+                                           adp_lo_ax[o + k] * qHi[k];
+                                    x = t;
+                                }
+                                tf = sycl::exp(-x) * (R(1) - xLo);
+                            } else {
+                                tf = sycl::exp(
+                                    -(hc[0] * hc[0] * adp_ax[o] +
+                                      hc[1] * hc[1] * adp_ax[o + 1] +
+                                      hc[2] * hc[2] * adp_ax[o + 2] +
+                                      R(2) * (hc[0] * hc[1] * adp_ax[o + 3] +
+                                              hc[0] * hc[2] * adp_ax[o + 4] +
+                                              hc[1] * hc[2] * adp_ax[o + 5])));
+                            }
+                        }
+
+                        R ffRe = sph + at.anomRe;
+                        R ffIm = at.anomIm;
+                        if (maxL >= 1) {
+                            const size_t o = (size_t(a) * nMults + m) * 9;
+                            const R x = frame_ax[o] * hv[0] +
+                                        frame_ax[o + 3] * hv[1] +
+                                        frame_ax[o + 6] * hv[2];
+                            const R y = frame_ax[o + 1] * hv[0] +
+                                        frame_ax[o + 4] * hv[1] +
+                                        frame_ax[o + 7] * hv[2];
+                            const R z = frame_ax[o + 2] * hv[0] +
+                                        frame_ax[o + 5] * hv[1] +
+                                        frame_ax[o + 8] * hv[2];
+                            R s[5] = {R(0), R(0), R(0), R(0), R(0)};
+                            multipoleSums(x,
+                                          y,
+                                          z,
+                                          maxL,
+                                          set_plm_ax,
+                                          size_t(curSet) * kPlmStride,
+                                          s);
+                            ffRe += c[2] * s[2] + c[4] * s[4];
+                            ffIm += c[1] * s[1] + c[3] * s[3];
+                        }
+
+                        const R aRe = tf * ffRe;
+                        const R aIm = tf * ffIm;
+                        const R tRe = phRe * aRe - phIm * aIm;
+                        const R tIm = phRe * aIm + phIm * aRe;
+                        fatRe += tRe;
+                        fatIm += tIm;
+
+                        if (dXyz || (dAdp && at.aniso)) {
+                            // h rotated as S^T h
+                            const size_t o = size_t(m) * 9;
+                            R hr[3];
+                            for (int i = 0; i < 3; i++)
+                                hr[i] = mult_rot_ax[o + i] * hc[0] +
+                                        mult_rot_ax[o + 3 + i] * hc[1] +
+                                        mult_rot_ax[o + 6 + i] * hc[2];
+                            if (dXyz) {
+                                for (int i = 0; i < 3; i++) {
+                                    dxRe[i] += hr[i] * tRe;
+                                    dxIm[i] += hr[i] * tIm;
+                                }
+                            }
+                            if (dAdp && at.aniso) {
+                                const R pr[6] = {hr[0] * hr[0],
+                                                 hr[1] * hr[1],
+                                                 hr[2] * hr[2],
+                                                 R(2) * hr[0] * hr[1],
+                                                 R(2) * hr[0] * hr[2],
+                                                 R(2) * hr[1] * hr[2]};
+                                for (int k = 0; k < 6; k++) {
+                                    daRe[k] += pr[k] * tRe;
+                                    daIm[k] += pr[k] * tIm;
+                                }
+                            }
+                        }
+                    }
+
+                    // F: atoms summed in R until a tile holds tileSize pairs
+                    tileRe += fatRe * at.occMult;
+                    tileIm += fatIm * at.occMult;
+                    tileN += nSymOps;
+                    if (tileN >= tileSize) {
+                        fRe += double(tileRe);
+                        fIm += double(tileIm);
+                        tileRe = R(0);
+                        tileIm = R(0);
+                        tileN = 0;
+                    }
+
+                    // gradients: this atom's terms summed in R over the
+                    // sub-group's reflections, then one FP64 atomic; constant
+                    // factors (-2 pi, 2 pi^2) are applied on the host
+                    const size_t atom = size_t(at.trueIdx);
+                    if (dXyz) {
+                        for (int i = 0; i < 3; i++) {
+                            const R v = sycl::reduce_over_group(
+                                sg,
+                                (dtRe * dxIm[i] + dtIm * dxRe[i]) * at.occMult,
+                                sycl::plus<R>());
+                            if (sg.leader())
+                                atomicAddDouble(
+                                    d_xyz_ax, 3 * atom + i, double(v));
+                        }
+                    }
+                    if (dAdp) {
+                        if (at.aniso) {
+                            for (int k = 0; k < 6; k++) {
+                                const R v = sycl::reduce_over_group(
+                                    sg,
+                                    (daIm[k] * dtIm - daRe[k] * dtRe) *
+                                        at.occMult,
+                                    sycl::plus<R>());
+                                if (sg.leader())
+                                    atomicAddDouble(
+                                        d_adp_ax, 6 * atom + k, double(v));
+                            }
+                        } else {
+                            const R v = sycl::reduce_over_group(
+                                sg,
+                                (fatIm * dtIm - fatRe * dtRe) * h2 * at.occMult,
+                                sycl::plus<R>());
+                            if (sg.leader())
+                                atomicAddDouble(d_adp_ax, 6 * atom, double(v));
+                        }
+                    }
+                    if (dOcc) {
+                        const R v = sycl::reduce_over_group(
+                            sg,
+                            (fatRe * dtRe - fatIm * dtIm) * at.mult,
+                            sycl::plus<R>());
+                        if (sg.leader())
+                            atomicAddDouble(d_occ_ax, atom, double(v));
+                    }
+                }
+                if (valid) {
+                    f_ax[2 * id] = fRe + double(tileRe);
+                    f_ax[2 * id + 1] = fIm + double(tileIm);
+                }
+            });
+    });
+
+    sycl::host_accessor f_h(f_buf, sycl::read_only);
+    sycl::host_accessor d_xyz_h(d_xyz_buf, sycl::read_only);
+    sycl::host_accessor d_adp_h(d_adp_buf, sycl::read_only);
+    sycl::host_accessor d_occ_h(d_occ_buf, sycl::read_only);
+    for (int i = 0; i < hklCount; i++)
+        f[i] = std::complex<REAL>(f_h[2 * size_t(i)], f_h[2 * size_t(i) + 1]);
+    for (int atom = 0; atom < trueNAtoms; atom++) {
+        auto &d = dTarget_dparam[atom];
+        d.occupancy_derivatives = d_occ_h[atom];
+        for (size_t j = 0; j < d.adp_derivatives.size(); j++)
+            d.adp_derivatives[j] =
+                two_pi_squared * d_adp_h[6 * size_t(atom) + j];
+        for (int j = 0; j < 3; j++)
+            d.atomic_position_derivatives[j] =
+                -two_pi * d_xyz_h[3 * size_t(atom) + j];
+    }
+}
+
+}  // namespace engine4_sycl
+#endif
+
 void HansenCoppens_SF_Engine4::calculateSF(
     const UnitCell &unitCell,
     const std::vector<sf_engine_data_types::HC_WfnParam> &wfnParams,  // per wfn
@@ -1166,6 +2861,14 @@ void HansenCoppens_SF_Engine4::calculateSF(
     const std::vector<int> &atomic_numbers)        // TODO use
 {
     printStep("calculateSF start");
+#ifndef SYCL
+    if (mSettings.precision !=
+        sf_engine_data_types::Engine4Settings::Precision::fp64)
+        on_error::throwException(
+            "Engine4 precision other than \"double\" needs a SYCL build",
+            __FILE__,
+            __LINE__);
+#endif
     const int trueNAtoms = atom_to_wfn_map.size();
     std::vector<int> usedAtomIndices;
     usedAtomIndices.clear();
@@ -2056,117 +3759,8 @@ void HansenCoppens_SF_Engine4::calculateSF(
     }
 
 #ifdef SYCL
-    sycl::queue queue;
-
-#define Vector3_to_vec(type, vector) \
-    ([vector]() {                    \
-        sycl::vec<type, 3> tmp;      \
-        tmp[0] = vector.x;           \
-        tmp[1] = vector.y;           \
-        tmp[2] = vector.z;           \
-        return tmp;                  \
-    }())
-
-#define vector_of_Vector3_to_buffer(type, value, name_prefix)              \
-    auto name_prefix##_buf = [&]() {                                       \
-        std::vector<sycl::vec<type, 3>> name_prefix##_vec(value.size());   \
-        for (size_t i = 0; i < value.size(); ++i) {                        \
-            Vector3<type> vec = value[i];                                  \
-            name_prefix##_vec[i] = Vector3_to_vec(type, vec);              \
-        }                                                                  \
-        return sycl::buffer<sycl::vec<type, 3>>(name_prefix##_vec.begin(), \
-                                                name_prefix##_vec.end());  \
-    }();
-
-#define vector_of_objects_to_buffer_of_values_for_property(  \
-    type, list, prop, name_prefix)                           \
-    auto name_prefix##_buf = [&]() {                         \
-        std::vector<type> name_prefix##_vec;                 \
-        name_prefix##_vec.reserve(list.size());              \
-        for (const auto &item : list) {                      \
-            name_prefix##_vec.push_back(item.prop);          \
-        }                                                    \
-        return sycl::buffer<type>(name_prefix##_vec.begin(), \
-                                  name_prefix##_vec.end());  \
-    }();
-
-#define flattened(list)                                              \
-    ([list]() {                                                      \
-        std::remove_reference<decltype(list)>::type::value_type tmp; \
-        for (auto &vec : list)                                       \
-            for (auto &el : vec) tmp.push_back(el);                  \
-        return tmp;                                                  \
-    }())
-
-#define offsets(list)                  \
-    ([list]() {                        \
-        std::vector<int> offsets;      \
-        int offset = 0;                \
-        for (auto &vec : list) {       \
-            offsets.push_back(offset); \
-            offset += vec.size();      \
-        }                              \
-        return offsets;                \
-    }())
-
-#define vecvec_to_buffers(list, buf_name_prefix)                         \
-    auto buf_name_prefix##_value_buf = [&]() {                           \
-        auto buf_name_prefix##_tmp = flattened(list);                    \
-        return sycl::buffer<std::remove_reference<                       \
-            decltype(list)>::type::value_type::value_type>(              \
-            buf_name_prefix##_tmp.begin(), buf_name_prefix##_tmp.end()); \
-    }();                                                                 \
-    auto buf_name_prefix##_offset_buf = [&]() {                          \
-        std::vector<int> buf_name_prefix##_offset_tmp = offsets(list);   \
-        return sycl::buffer<int>(buf_name_prefix##_offset_tmp.begin(),   \
-                                 buf_name_prefix##_offset_tmp.end());    \
-    }();
-
-#define vector_times_matrix(vector, col0, col1, col2)  \
-    ([vector, col0, col1, col2]() {                    \
-        decltype(vector) tmp(0);                       \
-        decltype(vector) tmp2 = vector * col0;         \
-        for (int i = 0; i < 3; ++i) tmp[0] += tmp2[i]; \
-        tmp2 = vector * col1;                          \
-        for (int i = 0; i < 3; ++i) tmp[1] += tmp2[i]; \
-        tmp2 = vector * col2;                          \
-        for (int i = 0; i < 3; ++i) tmp[2] += tmp2[i]; \
-        return tmp;                                    \
-    }())
-
-#define vec_of_matrix_to_columns(list)                             \
-    ([list]() {                                                    \
-        std::array<std::vector<sycl::vec<REAL, 3>>, 3> res;        \
-        for (auto matrix : list)                                   \
-            for (int i = 0; i < 3; ++i) {                          \
-                sycl::vec<REAL, 3> tmp;                            \
-                for (int j = 0; j < 3; ++j) tmp[j] = matrix(j, i); \
-                res[i].push_back(tmp);                             \
-            }                                                      \
-        return res;                                                \
-    }())
-
-#define vec_of_matrix_to_column_buffers(list, buf_name_prefix)               \
-    auto [buf_name_prefix##_column0_buf,                                     \
-          buf_name_prefix##_column1_buf,                                     \
-          buf_name_prefix##_column2_buf] = [&]() {                           \
-        auto buf_name_prefix##_tmp = vec_of_matrix_to_columns(list);         \
-        using buffer_type = sycl::buffer<sycl::vec<REAL, 3>>;                \
-        return std::make_tuple(buffer_type(buf_name_prefix##_tmp[0].begin(), \
-                                           buf_name_prefix##_tmp[0].end()),  \
-                               buffer_type(buf_name_prefix##_tmp[1].begin(), \
-                                           buf_name_prefix##_tmp[1].end()),  \
-                               buffer_type(buf_name_prefix##_tmp[2].begin(), \
-                                           buf_name_prefix##_tmp[2].end())); \
-    }();
-
-    sycl::range<1> job_num(hklCount);
-
-    vector_of_Vector3_to_buffer(int, hkl_indices, hkl);
-
-    sycl::buffer<std::complex<REAL>> f_buf(hklCount);
-    // per atom type: highest l with a non-zero population, capped by the
-    // wavefunction (as in Engine3); -1 for spherical (HC-IAM) types
+    // typeMaxL and the electron form factors at h = 0 come from members; the
+    // SYCL implementations are free functions
     std::vector<int> typeMaxL;
     {
         std::vector<int> type2Wfn;
@@ -2179,686 +3773,71 @@ void HansenCoppens_SF_Engine4::calculateSF(
                              defValSlaterNormalization,
                              typeMaxL);
     }
-    sycl::buffer<int> type_max_l_buf(typeMaxL);
-
-    // used atoms ordered by (spherical, wfn, combo): spherical and multipolar
-    // atoms do not mix within a stretch of the atom loop, and the kernel
-    // recomputes the core and valence form factors only when they change
-    auto atom_order_buf = [&]() {
-        std::vector<int> order(nAtoms);
-        std::iota(order.begin(), order.end(), 0);
-        const auto key = [&](int atom) {
-            const int combo = atomToUsedWfnTypeCombo[atom];
-            const bool spherical =
-                typeMaxL[atom_to_type_map[usedAtomIndices[atom]]] < 0;
-            return std::make_tuple(
-                !spherical, usedWfnTypeCombo[combo][0], combo);
-        };
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            return key(a) < key(b);
-        });
-        return sycl::buffer<int>(order.begin(), order.end());
-    }();
-
-    // symOp indices grouped by rotation; rotation m owns
-    // multSymOps[multSymOpStart[m] .. multSymOpStart[m + 1])
-    std::vector<int> multSymOpStart(symOpMultCount + 1, 0);
-    for (int symOpIdx = 0; symOpIdx < nSymOps; symOpIdx++)
-        multSymOpStart[symOpToMult[symOpIdx] + 1]++;
-    for (int m = 0; m < symOpMultCount; m++)
-        multSymOpStart[m + 1] += multSymOpStart[m];
-    std::vector<int> multSymOps(nSymOps);
-    {
-        std::vector<int> next(multSymOpStart.begin(), multSymOpStart.end() - 1);
-        for (int symOpIdx = 0; symOpIdx < nSymOps; symOpIdx++)
-            multSymOps[next[symOpToMult[symOpIdx]]++] = symOpIdx;
-    }
-    sycl::buffer<int> mult_sym_ops_buf(multSymOps);
-    sycl::buffer<int> mult_sym_op_start_buf(multSymOpStart);
-    sycl::buffer<std::array<int, 2>> used_wfn_type_combo_buf(usedWfnTypeCombo);
-    vector_of_objects_to_buffer_of_values_for_property(
-        REAL, typeParams, kappa_spherical, type_kappa_spherical);
-    vector_of_objects_to_buffer_of_values_for_property(
-        REAL, typeParams, p_val, type_p_val);
-    vector_of_objects_to_buffer_of_values_for_property(
-        REAL, typeParams, kappa_def_valence, type_kappa_def_valence);
-    vector_of_objects_to_buffer_of_values_for_property(
-        REAL, wfnParams, def_valence_exp, wfn_def_valence_exp);
-    sycl::buffer<int> atom_to_used_wfn_type_combo_buf(atomToUsedWfnTypeCombo);
-    sycl::buffer<REAL> atomic_occupancy_buf(atomic_occupancy);
-    sycl::buffer<REAL> atomic_multiplicity_factor_buf(
-        atomic_multiplicity_factor);
-    sycl::buffer<int> used_atom_indices_buf(usedAtomIndices);
-    sycl::buffer<int> used_wfns_buf(usedWfns);
-    sycl::buffer<int> used_types_buf(usedTypes);
-    sycl::buffer<int> atom_to_wfn_map_buf(atom_to_wfn_map);
-    sycl::buffer<int> atom_to_type_map_buf(atom_to_type_map);
-    sycl::buffer<int> sym_op_to_offset_buf(symOpToOffset);
-
-    // p_lm of type t flattened; row l holds 2l+1 values, so rows 0..l-1 take
-    // l*l entries and (l, m) is at typePlmOffsets[t] + l * l + (m + l)
-    std::vector<REAL> typePlm;
-    std::vector<int> typePlmOffsets;
-    typePlmOffsets.reserve(typeParams.size());
-    for (const auto &type : typeParams) {
-        typePlmOffsets.push_back(typePlm.size());
-        for (int l = 0; l < type.p_lm.size(); l++) {
-            if (type.p_lm[l].size() != 2 * l + 1)
-                on_error::throwException(
-                    string("p_lm[l] must have 2l+1 elements"),
-                    __FILE__,
-                    __LINE__);
-            typePlm.insert(
-                typePlm.end(), type.p_lm[l].begin(), type.p_lm[l].end());
-        }
-    }
-    sycl::buffer<REAL> type_p_lm_buf(typePlm);
-    sycl::buffer<int> type_p_lm_offsets_buf(typePlmOffsets);
-
-    vecvec_to_buffers(atomic_displacement_parameters,
-                      atomic_displacement_parameters);
-    size_t atomic_displacement_parameter_count =
-        atomic_displacement_parameters_value_buf.size();
-    size_t atomic_displacement_parameters_size =
-        atomic_displacement_parameters.size();
-
-    vecvec_to_buffers(N, n);
-
-    vec_of_matrix_to_column_buffers(symOpMults, sym_op_mults);
-    vec_of_matrix_to_column_buffers(local_coordinate_systems,
-                                    local_coordinate_systems);
-
-    // [atom][symOpMult][xyz]
-    auto r_atom_rot_buf = [&]() {
-        std::vector<REAL> values;
-        values.reserve(size_t(nAtoms) * symOpMultCount * 3);
-        for (const auto &perAtom : r_atom_rot)
-            for (const auto &r : perAtom)
-                for (int k = 0; k < 3; ++k) values.push_back(r[k]);
-        return sycl::buffer<REAL>(values.begin(), values.end());
-    }();
-
-    // [symOpOffset][xyz]
-    auto sym_op_offsets_buf = [&]() {
-        std::vector<REAL> values;
-        values.reserve(size_t(symOpOffsetCount) * 3);
-        for (const auto &t : symOpOffsets)
-            for (int k = 0; k < 3; ++k) values.push_back(t[k]);
-        return sycl::buffer<REAL>(values.begin(), values.end());
-    }();
-
-    // [atom][symOpMult][U00, U11, U22, U01, U02, U12], zero for iso atoms
-    auto rotated_us_buf = [&]() {
-        std::vector<REAL> values(size_t(nAtoms) * symOpMultCount * 6, 0.0);
-        for (int atom = 0; atom < nAtoms; ++atom) {
-            for (int m = 0; m < (int)rotatedUs[atom].size(); ++m) {
-                const auto &u = rotatedUs[atom][m];
-                REAL *dst = &values[(size_t(atom) * symOpMultCount + m) * 6];
-                dst[0] = u(0, 0);
-                dst[1] = u(1, 1);
-                dst[2] = u(2, 2);
-                dst[3] = u(0, 1);
-                dst[4] = u(0, 2);
-                dst[5] = u(1, 2);
-            }
-        }
-        return sycl::buffer<REAL>(values.begin(), values.end());
-    }();
-
-    Matrix3d f2c = recUnitCell.getFractionalToCartesianMatrix();
-    sycl::vec<REAL, 3> f2c_0;
-    for (int i = 0; i < 3; ++i) f2c_0[i] = f2c(0, i);
-    sycl::vec<REAL, 3> f2c_1;
-    for (int i = 0; i < 3; ++i) f2c_1[i] = f2c(1, i);
-    sycl::vec<REAL, 3> f2c_2;
-    for (int i = 0; i < 3; ++i) f2c_2[i] = f2c(2, i);
-
-    // vector_of_objects_to_buffer_of_values_for_property(
-    //     REAL, dTarget_dparam, occupancy_derivatives, occupancy_derivatives);
-
-    // Wfn params
-    struct wfn_param_meta {
-        uint32_t core_coeff_off;
-        uint32_t core_coeff_sz;
-
-        uint32_t core_exp_off;
-        uint32_t core_exp_sz;
-
-        uint32_t core_pow_off;
-        uint32_t core_pow_sz;
-
-        uint32_t valence_coeff_off;
-        uint32_t valence_coeff_sz;
-
-        uint32_t valence_exp_off;
-        uint32_t valence_exp_sz;
-
-        uint32_t valence_pow_off;
-        uint32_t valence_pow_sz;
-
-        uint32_t def_valence_pow_off;
-        uint32_t def_valence_pow_sz;
-    };
-
-    std::vector<wfn_param_meta> wfn_param_metas;
-    std::vector<REAL> core_coeffs;
-    std::vector<REAL> core_exps;
-    std::vector<int> core_pows;
-    std::vector<REAL> valence_coeffs;
-    std::vector<REAL> valence_exps;
-    std::vector<int> valence_pows;
-    std::vector<int> def_valence_pows;
-    std::vector<std::complex<REAL>> anomalous_scatterings;
-
-    for (uint32_t i = 0; i < wfnCount; i++) {
-        wfn_param_meta meta{};
-        const auto &wfn = wfnParams[usedWfns[i]];
-
-        anomalous_scatterings.push_back(wfn.anomalous_scattering);
-
-#define PROCESS_PARAM(name)                    \
-    uint32_t name##_sz = wfn.name.size();      \
-    meta.name##_sz = name##_sz;                \
-    meta.name##_off = name##s.size();          \
-    for (uint32_t j = 0; j < name##_sz; j++) { \
-        name##s.push_back(wfn.name[j]);        \
-    }
-
-        PROCESS_PARAM(core_coeff);
-        PROCESS_PARAM(core_exp);
-        PROCESS_PARAM(core_pow);
-        PROCESS_PARAM(valence_coeff);
-        PROCESS_PARAM(valence_exp);
-        PROCESS_PARAM(valence_pow);
-        PROCESS_PARAM(def_valence_pow);
-
-#undef PROCESS_PARAM
-        wfn_param_metas.push_back(meta);
-    }
-
-    constexpr auto make_buffer = [](auto values) {
-        using value_type = typename decltype(values)::value_type;
-        return sycl::buffer<value_type>(values.begin(), values.end());
-    };
-
-    auto wfn_param_metas_buff = make_buffer(std::move(wfn_param_metas));
-    auto core_coeffs_buff = make_buffer(std::move(core_coeffs));
-    auto core_exps_buff = make_buffer(std::move(core_exps));
-    auto core_pows_buff = make_buffer(std::move(core_pows));
-    auto valence_coeffs_buff = make_buffer(std::move(valence_coeffs));
-    auto valence_exps_buff = make_buffer(std::move(valence_exps));
-    auto valence_pows_buff = make_buffer(std::move(valence_pows));
-    auto def_valence_pows_buff = make_buffer(std::move(def_valence_pows));
-    auto anomalous_scatterings_buff =
-        make_buffer(std::move(anomalous_scatterings));
-
-    auto atomic_position_derivatives_buf = [&]() {
-        std::vector<sycl::vec<REAL, 3>> atomic_position_derivatives_vec(
-            dTarget_dparam.size(), sycl::vec{0., 0., 0.});
-        return sycl::buffer<sycl::vec<REAL, 3>>(
-            atomic_position_derivatives_vec.begin(),
-            atomic_position_derivatives_vec.end());
-    }();
-
-    auto adp_derivatives_buf = [&]() {
-        std::vector<std::array<REAL, 6>> adp_derivatives_vec(
-            dTarget_dparam.size(), std::array{0., 0., 0., 0., 0., 0.});
-        return sycl::buffer<std::array<REAL, 6>>(adp_derivatives_vec.begin(),
-                                                 adp_derivatives_vec.end());
-    }();
-
-    auto occupancy_derivatives_buf = [&]() {
-        std::vector<REAL> occupancy_derivatives_vec(dTarget_dparam.size(), 0);
-        return sycl::buffer<REAL>(occupancy_derivatives_vec.begin(),
-                                  occupancy_derivatives_vec.end());
-    }();
-
-    sycl::buffer<std::complex<REAL>> dtarget_df_buf(dTarget_df);
-    sycl::buffer<std::complex<REAL>> anomalous_dispersion_buf(
-        anomalous_dispersion);
-    const bool anomalous_dispersion_empty = anomalous_dispersion.empty();
-
-    // per atom (all atoms): Z and electron form factor at h = 0, used by the
-    // Mott-Bethe conversion when electron scattering is on
-    std::vector<REAL> atomicNumbersReal(trueNAtoms, 0.0);
     std::vector<REAL> electronF000(trueNAtoms, 0.0);
-    if (electron) {
-        electronScatteringAt000(atomic_numbers, electronF000);
-        for (int i = 0; i < trueNAtoms; i++)
-            atomicNumbersReal[i] = atomic_numbers[i];
-    }
-    sycl::buffer<REAL> atomic_numbers_buf(atomicNumbersReal);
-    sycl::buffer<REAL> electron_f000_buf(electronF000);
+    if (electron) electronScatteringAt000(atomic_numbers, electronF000);
 
-    queue.submit([&](sycl::handler &cgh) {
-        sycl::accessor f_ax(f_buf, cgh, sycl::write_only);
-        sycl::accessor atom_order_ax(atom_order_buf, cgh, sycl::read_only);
-        sycl::accessor mult_sym_ops_ax(mult_sym_ops_buf, cgh, sycl::read_only);
-        sycl::accessor mult_sym_op_start_ax(
-            mult_sym_op_start_buf, cgh, sycl::read_only);
-        sycl::accessor hkl_ax(hkl_buf, cgh, sycl::read_only);
-        sycl::accessor used_wfn_type_combo_ax(
-            used_wfn_type_combo_buf, cgh, sycl::read_only);
-        sycl::accessor type_kappa_spherical_ax(
-            type_kappa_spherical_buf, cgh, sycl::read_only);
-        sycl::accessor type_p_val_ax(type_p_val_buf, cgh, sycl::read_only);
-        sycl::accessor type_kappa_def_valence_ax(
-            type_kappa_def_valence_buf, cgh, sycl::read_only);
-        sycl::accessor wfn_def_valence_exp_ax(
-            wfn_def_valence_exp_buf, cgh, sycl::read_only);
-        sycl::accessor atom_to_used_wfn_type_combo_ax(
-            atom_to_used_wfn_type_combo_buf, cgh, sycl::read_only);
-        sycl::accessor atomic_occupancy_ax(
-            atomic_occupancy_buf, cgh, sycl::read_only);
-        sycl::accessor atomic_multiplicity_factor_ax(
-            atomic_multiplicity_factor_buf, cgh, sycl::read_only);
-        sycl::accessor used_atom_indices_ax(
-            used_atom_indices_buf, cgh, sycl::read_only);
-        sycl::accessor used_wfns_ax(used_wfns_buf, cgh, sycl::read_only);
-        sycl::accessor used_types_ax(used_types_buf, cgh, sycl::read_only);
-        sycl::accessor atomic_displacement_parameters_value_ax(
-            atomic_displacement_parameters_value_buf, cgh, sycl::read_only);
-        sycl::accessor atomic_displacement_parameters_offset_ax(
-            atomic_displacement_parameters_offset_buf, cgh, sycl::read_only);
-        sycl::accessor atom_to_wfn_map_ax(
-            atom_to_wfn_map_buf, cgh, sycl::read_only);
-        sycl::accessor atom_to_type_map_ax(
-            atom_to_type_map_buf, cgh, sycl::read_only);
-        sycl::accessor n_value_ax(n_value_buf, cgh, sycl::read_only);
-        sycl::accessor n_offset_ax(n_offset_buf, cgh, sycl::read_only);
-        sycl::accessor sym_op_mults_column0_ax(
-            sym_op_mults_column0_buf, cgh, sycl::read_only);
-        sycl::accessor sym_op_mults_column1_ax(
-            sym_op_mults_column1_buf, cgh, sycl::read_only);
-        sycl::accessor sym_op_mults_column2_ax(
-            sym_op_mults_column2_buf, cgh, sycl::read_only);
-        sycl::accessor local_coordinate_systems_column0_ax(
-            local_coordinate_systems_column0_buf, cgh, sycl::read_only);
-        sycl::accessor local_coordinate_systems_column1_ax(
-            local_coordinate_systems_column1_buf, cgh, sycl::read_only);
-        sycl::accessor local_coordinate_systems_column2_ax(
-            local_coordinate_systems_column2_buf, cgh, sycl::read_only);
-        sycl::accessor sym_op_to_offset_ax(
-            sym_op_to_offset_buf, cgh, sycl::read_only);
-        sycl::accessor r_atom_rot_ax(r_atom_rot_buf, cgh, sycl::read_only);
-        sycl::accessor sym_op_offsets_ax(
-            sym_op_offsets_buf, cgh, sycl::read_only);
-        sycl::accessor rotated_us_ax(rotated_us_buf, cgh, sycl::read_only);
-        sycl::accessor type_max_l_ax(type_max_l_buf, cgh, sycl::read_only);
-        sycl::accessor anomalous_scattering_ax(
-            anomalous_scatterings_buff, cgh, sycl::read_only);
-        sycl::accessor atomic_position_derivatives_ax(
-            atomic_position_derivatives_buf, cgh, sycl::read_write);
-        sycl::accessor adp_derivatives_ax(
-            adp_derivatives_buf, cgh, sycl::read_write);
-        sycl::accessor occupancy_derivatives_ax(
-            occupancy_derivatives_buf, cgh, sycl::read_write);
-        sycl::accessor dtarget_df_ax(dtarget_df_buf, cgh, sycl::read_only);
-        sycl::accessor anomalous_dispersion_ax(
-            anomalous_dispersion_buf, cgh, sycl::read_only);
-        sycl::accessor atomic_numbers_ax(
-            atomic_numbers_buf, cgh, sycl::read_only);
-        sycl::accessor electron_f000_ax(
-            electron_f000_buf, cgh, sycl::read_only);
+    const engine4_sycl::SyclInputs in{wfnParams,
+                                      typeParams,
+                                      atom_to_wfn_map,
+                                      atom_to_type_map,
+                                      atomicPositions,
+                                      atomic_displacement_parameters,
+                                      atomic_occupancy,
+                                      anomalous_dispersion,
+                                      atomic_multiplicity_factor,
+                                      local_coordinate_systems,
+                                      symOps,
+                                      hkl_indices,
+                                      dTarget_df,
+                                      derivativesSwitch,
+                                      electron,
+                                      atomic_numbers,
+                                      trueNAtoms,
+                                      hklCount,
+                                      nAtoms,
+                                      nSymOps,
+                                      symOpMultCount,
+                                      symOpOffsetCount,
+                                      wfnCount,
+                                      usedAtomIndices,
+                                      symOpMults,
+                                      symOpToMult,
+                                      symOpOffsets,
+                                      symOpToOffset,
+                                      r_atom_rot,
+                                      rotatedUs,
+                                      recUnitCell,
+                                      usedWfns,
+                                      usedTypes,
+                                      usedWfnTypeCombo,
+                                      atomToUsedWfnTypeCombo,
+                                      N,
+                                      typeMaxL,
+                                      electronF000};
 
-        sycl::accessor type_p_lm_ax(type_p_lm_buf, cgh, sycl::read_only);
-        sycl::accessor type_p_lm_offsets_ax(
-            type_p_lm_offsets_buf, cgh, sycl::read_only);
-
-        // Wfn params
-        sycl::accessor wfn_param_metas_ax(
-            wfn_param_metas_buff, cgh, sycl::read_only);
-        sycl::accessor core_coeffs_ax(core_coeffs_buff, cgh, sycl::read_only);
-        sycl::accessor core_exps_ax(core_exps_buff, cgh, sycl::read_only);
-        sycl::accessor core_pows_ax(core_pows_buff, cgh, sycl::read_only);
-        sycl::accessor valence_coeffs_ax(
-            valence_coeffs_buff, cgh, sycl::read_only);
-        sycl::accessor valence_exps_ax(valence_exps_buff, cgh, sycl::read_only);
-        sycl::accessor valence_pows_ax(valence_pows_buff, cgh, sycl::read_only);
-        sycl::accessor def_valence_pows_ax(
-            def_valence_pows_buff, cgh, sycl::read_only);
-
-        cgh.parallel_for<class calculate_sf>(job_num, [=](sycl::id<1> job_id) {
-            size_t id = job_id.get(0);
-
-            sycl::vec<int, 3> hkl = hkl_ax[id];
-
-            std::complex<REAL> f_acc = 0;
-
-            sycl::vec<REAL, 3> cartesian_h(0);
-            sycl::vec<REAL, 3> hkl_real{hkl[0], hkl[1], hkl[2]};
-            sycl::vec<REAL, 3> tmp = f2c_0 * hkl_real;
-            cartesian_h[0] = tmp[0] + tmp[1] + tmp[2];
-            tmp = f2c_1 * hkl_real;
-            cartesian_h[1] = tmp[0] + tmp[1] + tmp[2];
-            tmp = f2c_2 * hkl_real;
-            cartesian_h[2] = tmp[0] + tmp[1] + tmp[2];
-
-            const REAL h_length_sq = cartesian_h[0] * cartesian_h[0] +
-                                     cartesian_h[1] * cartesian_h[1] +
-                                     cartesian_h[2] * cartesian_h[2];
-            REAL h_length = sycl::sqrt(h_length_sq);
-
-            sycl::vec<REAL, 3> h_versor = closeToZero(h_length)
-                                              ? sycl::vec<REAL, 3>{0}
-                                              : cartesian_h / h_length;
-
-            int current_wfn = -1;
-            int current_combo = -1;
-            REAL f_core = 0.0;
-            REAL val = 0.0;
-
-            for (int atom_ord = 0; atom_ord < nAtoms; ++atom_ord) {
-                const int atom_i = atom_order_ax[atom_ord];
-                const int combo_i = atom_to_used_wfn_type_combo_ax[atom_i];
-                if (combo_i != current_combo) {
-                    const auto combo = used_wfn_type_combo_ax[combo_i];
-                    const wfn_param_meta wfn_meta =
-                        wfn_param_metas_ax[combo[0]];
-                    if (combo[0] != current_wfn) {
-                        f_core = 0.0;
-                        for (int k = 0; k < wfn_meta.core_coeff_sz; k++) {
-                            REAL core_coeff_k =
-                                core_coeffs_ax[wfn_meta.core_coeff_off + k];
-                            REAL core_pow_k =
-                                core_pows_ax[wfn_meta.core_pow_off + k];
-                            REAL core_exp_k =
-                                core_exps_ax[wfn_meta.core_exp_off + k];
-                            // TODO find out why pow+2 in all gFunction pow
-                            f_core +=
-                                core_coeff_k *
-                                gFunction_sycl(
-                                    0, core_pow_k + 2, h_length, core_exp_k);
-                        }
-                        f_core *= four_pi;
-                        current_wfn = combo[0];
-                    }
-
-                    const auto type_i = used_types_ax[combo[1]];
-                    const auto h = h_length / type_kappa_spherical_ax[type_i];
-                    val = 0.0;
-                    for (int k = 0; k < wfn_meta.valence_coeff_sz; k++) {
-                        REAL valence_pow_k =
-                            valence_pows_ax[wfn_meta.valence_pow_off + k];
-                        REAL valence_exp_k =
-                            valence_exps_ax[wfn_meta.valence_exp_off + k];
-                        REAL valence_coeff_k =
-                            valence_coeffs_ax[wfn_meta.valence_coeff_off + k];
-                        val += valence_coeff_k *
-                               gFunction_sycl(
-                                   0, valence_pow_k + 2, h, valence_exp_k);
-                    }
-                    val *= type_p_val_ax[type_i] * four_pi;
-                    current_combo = combo_i;
-                }
-
-                std::complex<REAL> perAtomF = 0.0;
-
-                bool iso = (used_atom_indices_ax[atom_i] + 1 ==
-                                    atomic_displacement_parameters_size
-                                ? atomic_displacement_parameter_count
-                                : atomic_displacement_parameters_offset_ax
-                                      [used_atom_indices_ax[atom_i] + 1]) -
-                               atomic_displacement_parameters_offset_ax
-                                   [used_atom_indices_ax[atom_i]] ==
-                           1;
-                const int wfn_i =
-                    atom_to_wfn_map_ax[used_atom_indices_ax[atom_i]];
-
-                const auto anomalous =
-                    anomalous_dispersion_empty
-
-                        ? anomalous_scattering_ax
-                              [used_wfn_type_combo_ax[combo_i][0]]
-                        : anomalous_dispersion_ax[used_atom_indices_ax[atom_i]];
-
-                std::array<std::complex<REAL>, 6> d_adp_p;
-                std::array<std::complex<REAL>, 3> d_xyz_p;
-
-                const REAL iso_temperature_factor =
-                    iso ? sycl::exp(
-                              -atomic_displacement_parameters_value_ax
-                                  [atomic_displacement_parameters_offset_ax
-                                       [used_atom_indices_ax[atom_i]]] *
-                              h_length_sq)
-                        : 0.0;
-
-                for (int symOpIdx = 0; symOpIdx < symOpMultCount; symOpIdx++) {
-                    std::complex<REAL> symOpFMult = 0.0;
-                    const int r_off = (atom_i * symOpMultCount + symOpIdx) * 3;
-                    for (int j = mult_sym_op_start_ax[symOpIdx];
-                         j < mult_sym_op_start_ax[symOpIdx + 1];
-                         j++) {
-                        const int t_off =
-                            sym_op_to_offset_ax[mult_sym_ops_ax[j]] * 3;
-                        REAL phase_angle = 0.0;
-                        for (int k = 0; k < 3; k++)
-                            phase_angle += (r_atom_rot_ax[r_off + k] +
-                                            sym_op_offsets_ax[t_off + k]) *
-                                           cartesian_h[k];
-                        phase_angle *= two_pi;
-                        symOpFMult += std::complex<REAL>(
-                            sycl::cos(phase_angle), sycl::sin(phase_angle));
-                    }
-
-                    REAL localF = iso_temperature_factor;
-                    if (not iso) {
-                        const int u_off =
-                            (atom_i * symOpMultCount + symOpIdx) * 6;
-                        localF =
-                            sycl::exp(-(cartesian_h[0] * cartesian_h[0] *
-                                            rotated_us_ax[u_off + 0] +
-                                        cartesian_h[1] * cartesian_h[1] *
-                                            rotated_us_ax[u_off + 1] +
-                                        cartesian_h[2] * cartesian_h[2] *
-                                            rotated_us_ax[u_off + 2] +
-                                        2.0 * (cartesian_h[0] * cartesian_h[1] *
-                                                   rotated_us_ax[u_off + 3] +
-                                               cartesian_h[0] * cartesian_h[2] *
-                                                   rotated_us_ax[u_off + 4] +
-                                               cartesian_h[1] * cartesian_h[2] *
-                                                   rotated_us_ax[u_off + 5])));
-                    }
-
-                    const auto type_i =
-                        atom_to_type_map_ax[used_atom_indices_ax[atom_i]];
-
-                    // spherical (HC-IAM) types have nl = 0: no deformation
-                    // term and no local frame
-                    const int nl = type_max_l_ax[type_i] + 1;
-                    sycl::vec<REAL, 3> h(0.0);
-                    if (nl > 0) {
-                        auto sym_op_mult_col0 =
-                            sym_op_mults_column0_ax[symOpIdx];
-                        auto sym_op_mult_col1 =
-                            sym_op_mults_column1_ax[symOpIdx];
-                        auto sym_op_mult_col2 =
-                            sym_op_mults_column2_ax[symOpIdx];
-                        auto local_coordinate_system_col0 =
-                            local_coordinate_systems_column0_ax
-                                [used_atom_indices_ax[atom_i]];
-                        auto local_coordinate_system_col1 =
-                            local_coordinate_systems_column1_ax
-                                [used_atom_indices_ax[atom_i]];
-                        auto local_coordinate_system_col2 =
-                            local_coordinate_systems_column2_ax
-                                [used_atom_indices_ax[atom_i]];
-                        auto h_times_sym =
-                            vector_times_matrix(h_versor,
-                                                sym_op_mult_col0,
-                                                sym_op_mult_col1,
-                                                sym_op_mult_col2);
-                        h = vector_times_matrix(h_times_sym,
-                                                local_coordinate_system_col0,
-                                                local_coordinate_system_col1,
-                                                local_coordinate_system_col2);
-                    }
-
-                    std::complex<REAL> dval;
-                    const int used_wfn_i = used_wfn_type_combo_ax
-                        [atom_to_used_wfn_type_combo_ax[atom_i]][0];
-                    const int p_lm_off = type_p_lm_offsets_ax[type_i];
-                    for (int l = 0; l < nl; l++) {
-                        // may be ordered differently than in publication
-                        // because the publication doesn't seem to have a
-                        // consistent ordering of arguments passed to g
-                        REAL def_valence_pow_l =
-                            def_valence_pows_ax[wfn_param_metas_ax[used_wfn_i]
-                                                    .def_valence_pow_off +
-                                                l];
-                        const REAL multPerL = gFunction_sycl(
-                            l,
-                            def_valence_pow_l + 2,
-                            h_length / type_kappa_def_valence_ax[type_i],
-                            wfn_def_valence_exp_ax[wfn_i]);
-
-                        REAL sumPerM = 0.0;
-                        for (int m = -l; m <= l; m++) {
-                            sumPerM +=
-                                type_p_lm_ax[p_lm_off + l * l + (m + l)] *
-                                densityNormalizedSycl(h, l, m);
-                        }
-                        dval += n_value_ax[n_offset_ax[wfn_i] + l] *
-                                (multPerL * sumPerM);
-                    }
-
-                    // Mott-Bethe, as in Engine3; anomalous is not converted
-                    std::complex<REAL> atomic_ff = dval + f_core + val;
-                    if (electron) {
-                        const int true_atom = used_atom_indices_ax[atom_i];
-                        if (h_length < 1e-10)
-                            atomic_ff = electron_f000_ax[true_atom];
-                        else
-                            atomic_ff =
-                                0.023934 *
-                                (atomic_numbers_ax[true_atom] - atomic_ff) /
-                                (0.25 * h_length_sq);
-                    }
-                    atomic_ff += anomalous;
-
-                    perAtomF += symOpFMult * localF * atomic_ff;
-
-                    auto col0 = sym_op_mults_column0_ax[symOpIdx];
-                    auto col1 = sym_op_mults_column1_ax[symOpIdx];
-                    auto col2 = sym_op_mults_column2_ax[symOpIdx];
-                    const auto h_rot =
-                        vector_times_matrix(cartesian_h, col0, col1, col2);
-
-                    if (derivativesSwitch.d_adp and not iso) {
-                        const std::array<REAL, 6> d_adp_p_part = {
-                            h_rot[0] * h_rot[0],
-                            h_rot[1] * h_rot[1],
-                            h_rot[2] * h_rot[2],
-                            h_rot[0] * h_rot[1] * 2,
-                            h_rot[0] * h_rot[2] * 2,
-                            h_rot[1] * h_rot[2] * 2};
-                        for (int i = 0; i < 6; i++) {
-                            d_adp_p[i] += d_adp_p_part[i] * symOpFMult *
-                                          localF * atomic_ff;
-                        }
-                    }
-                    if (derivativesSwitch.d_xyz) {
-                        for (int i = 0; i < 3; i++) {
-                            d_xyz_p[i] +=
-                                h_rot[i] * symOpFMult * localF * atomic_ff;
-                        }
-                    }
-                }
-                f_acc +=
-                    perAtomF *
-                    atomic_occupancy_ax[used_atom_indices_ax[atom_i]] *
-                    atomic_multiplicity_factor_ax[used_atom_indices_ax[atom_i]];
-
-                if (derivativesSwitch.d_xyz) {
-                    for (int i = 0; i < 3; i++) {
-                        auto ref = sycl::atomic_ref<
-                            REAL,
-                            sycl::memory_order::relaxed,
-                            sycl::memory_scope_device,
-                            sycl::access::address_space::global_space>(
-                            atomic_position_derivatives_ax
-                                [used_atom_indices_ax[atom_i]][i]);
-                        ref.fetch_sub(
-                            (dtarget_df_ax[id].real() * d_xyz_p[i].imag() +
-                             dtarget_df_ax[id].imag() * d_xyz_p[i].real()) *
-                            atomic_occupancy_ax[used_atom_indices_ax[atom_i]] *
-                            atomic_multiplicity_factor_ax
-                                [used_atom_indices_ax[atom_i]] *
-                            two_pi);
-                    }
-                }
-                if (derivativesSwitch.d_adp) {
-                    if (iso) {
-                        const auto d_adp_part = perAtomF * square(h_length);
-                        auto ref = sycl::atomic_ref<
-                            REAL,
-                            sycl::memory_order::relaxed,
-                            sycl::memory_scope_device,
-                            sycl::access::address_space::global_space>(
-                            adp_derivatives_ax[used_atom_indices_ax[atom_i]]
-                                              [0]);
-                        ref.fetch_add(
-                            (d_adp_part.imag() * dtarget_df_ax[id].imag() -
-                             d_adp_part.real() * dtarget_df_ax[id].real()) *
-                            two_pi_squared *
-                            atomic_occupancy_ax[used_atom_indices_ax[atom_i]] *
-                            atomic_multiplicity_factor_ax
-                                [used_atom_indices_ax[atom_i]]);
-                    } else {
-                        for (int i = 0; i < 6; i++) {
-                            auto ref = sycl::atomic_ref<
-                                REAL,
-                                sycl::memory_order::relaxed,
-                                sycl::memory_scope_device,
-                                sycl::access::address_space::global_space>(
-                                adp_derivatives_ax[used_atom_indices_ax[atom_i]]
-                                                  [i]);
-                            ref.fetch_add(
-                                (d_adp_p[i].imag() * dtarget_df_ax[id].imag() -
-                                 d_adp_p[i].real() * dtarget_df_ax[id].real()) *
-                                two_pi_squared *
-                                atomic_occupancy_ax
-                                    [used_atom_indices_ax[atom_i]] *
-                                atomic_multiplicity_factor_ax
-                                    [used_atom_indices_ax[atom_i]]);
-                        }
-                    }
-                }
-                if (derivativesSwitch.d_occ) {
-                    const auto d_occ_part = perAtomF *
-                                            atomic_multiplicity_factor_ax
-                                                [used_atom_indices_ax[atom_i]];
-                    auto ref = sycl::atomic_ref<
-                        REAL,
-                        sycl::memory_order::relaxed,
-                        sycl::memory_scope_device,
-                        sycl::access::address_space::global_space>(
-                        occupancy_derivatives_ax[used_atom_indices_ax[atom_i]]);
-                    ref.fetch_add(d_occ_part.real() * dtarget_df_ax[id].real() -
-                                  d_occ_part.imag() * dtarget_df_ax[id].imag());
-                }
-            }
-            f_ax[id] = f_acc;
-        });
-    });
-
-    sycl::host_accessor f_ax(f_buf, sycl::read_only);
-    sycl::host_accessor adp_derivatives_ax(adp_derivatives_buf,
-                                           sycl::read_only);
-    sycl::host_accessor occupancy_derivatives_ax(occupancy_derivatives_buf,
-                                                 sycl::read_only);
-    sycl::host_accessor atomic_position_derivatives_ax(
-        atomic_position_derivatives_buf, sycl::read_only);
-
-    for (int i = 0; i < hklCount; ++i) f[i] = f_ax[i];
-    for (int i = 0; i < dTarget_dparam.size(); ++i) {
-        dTarget_dparam[i].occupancy_derivatives = occupancy_derivatives_ax[i];
-        const auto adp = adp_derivatives_ax[i];
-        for (int j = 0; j < atomic_displacement_parameters[i].size(); ++j)
-            dTarget_dparam[i].adp_derivatives[j] = adp[j];
-        for (int j = 0; j < 3; ++j)
-            dTarget_dparam[i].atomic_position_derivatives[j] =
-                atomic_position_derivatives_ax[i][j];
+    using Precision = sf_engine_data_types::Engine4Settings::Precision;
+    const bool table = mSettings.radial ==
+                       sf_engine_data_types::Engine4Settings::Radial::table;
+    switch (mSettings.precision) {
+        case Precision::fp64:
+            engine4_sycl::calculateSF_sycl_fp64(in, f, dTarget_dparam);
+            break;
+        case Precision::mixed:
+            if (table)
+                engine4_sycl::calculateSF_sycl_rebuilt<float, true>(
+                    in, mSettings, f, dTarget_dparam);
+            else
+                engine4_sycl::calculateSF_sycl_rebuilt<float, false>(
+                    in, mSettings, f, dTarget_dparam);
+            break;
+        case Precision::intermediate:
+            if (table)
+                engine4_sycl::calculateSF_sycl_rebuilt<double, true>(
+                    in, mSettings, f, dTarget_dparam);
+            else
+                engine4_sycl::calculateSF_sycl_rebuilt<double, false>(
+                    in, mSettings, f, dTarget_dparam);
+            break;
     }
 #else
 #pragma omp parallel for num_threads(nThreads) schedule(guided)

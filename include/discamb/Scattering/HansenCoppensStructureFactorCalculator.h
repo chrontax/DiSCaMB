@@ -61,6 +61,8 @@ public:
     void setModel(const Crystal &crystal, const HC_ModelParameters &parameters);
 
     void setElectronScattering(bool electronScattering);
+    /** run-time variant of engine CPU_v4 (precision, tiles, radial functions) */
+    void setEngine4Settings(const sf_engine_data_types::Engine4Settings &settings);
 
     /**
     Sets convention for derivatives calculation:
@@ -254,6 +256,7 @@ private:
     //std::string mPointGroupSymmetry;
     std::vector<Matrix3i> mPointGroupOperations;
     bool mElectronScattering = false;
+    sf_engine_data_types::Engine4Settings mEngine4Settings;
     bool mDefValSymm = false;
     std::vector<int> mAtomicNumbers;
 

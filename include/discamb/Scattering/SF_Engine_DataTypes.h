@@ -111,6 +111,28 @@ struct SymmetryOperation {
     Matrix3<REAL> rotation;
     Vector3<REAL> translation;
 };
+
+/**
+  \brief run-time variant of HansenCoppens_SF_Engine4 (engine "CPU_v4") in a
+  SYCL build, set from the JSON keys "precision", "tile size", "radial" and
+  "radial grid"
+  */
+
+struct Engine4Settings {
+    /** fp64: the FP64 kernel; mixed: rebuilt kernel computing in FP32 and
+     * accumulating in FP64; intermediate: the rebuilt kernel in FP64 */
+    enum class Precision { fp64, mixed, intermediate };
+    /** table: radial functions interpolated from tables built in FP64;
+     * fp64: evaluated in FP64 once per reflection and atom type */
+    enum class Radial { table, fp64 };
+
+    Precision precision = Precision::fp64;
+    Radial radial = Radial::table;
+    /** number of pair terms summed in the compute type before an FP64 add */
+    int tileSize = 32;
+    /** number of points of the radial function tables */
+    int radialGridSize = 4096;
+};
 }  // namespace sf_engine_data_types
 
 /** @}*/

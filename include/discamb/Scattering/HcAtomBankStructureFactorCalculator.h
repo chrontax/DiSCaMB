@@ -1,5 +1,6 @@
 #pragma once
 #include "discamb/Scattering/SfCalculator.h"
+#include "discamb/Scattering/SF_Engine_DataTypes.h"
 #include "discamb/AtomTyping/AtomType.h"
 #include "discamb/AtomTyping/StructureWithDescriptors.h"
 #include "discamb/Scattering/AtomTypeHC_Parameters.h"
@@ -114,6 +115,8 @@ namespace discamb {
 
         virtual ~HcAtomBankStructureFactorCalculator();
         virtual void setAnomalous(const std::vector<std::complex<double> > & anomalous);
+        // run-time variant of engine CPU_v4 (algorithm macromol)
+        void setEngine4Settings(const sf_engine_data_types::Engine4Settings& settings);
         virtual Crystal const& getCrystal() const { return mHcCalculator->getCrystal(); };
         virtual void calculateStructureFactorsAndDerivatives(
             const std::vector<AtomInCrystal> &atoms,

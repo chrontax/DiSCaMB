@@ -9,6 +9,7 @@
 #include "discamb/HC_Model/SlaterOrbitalWfnData.h"
 #include "discamb/Scattering/AtomTypeHC_Parameters.h"
 #include "discamb/Scattering/CombinedStructureFactorCalculator.h"
+#include "discamb/Scattering/SF_Engine_DataTypes.h"
 #include "discamb/Scattering/disordered_structure_fragments.h"
 #include "discamb/StructuralProperties/MacromolecularStructuralInformation.h"
 
@@ -50,6 +51,8 @@ namespace discamb {
         std::vector<disordered_structure_fragments::Fragment> taamFragments;
         MacromolecularStructuralInformation macromolecularInfo;
         std::string engine = "CPU";
+        // keys "precision", "tile size", "radial", "radial grid" (engine CPU_v4)
+        sf_engine_data_types::Engine4Settings engine4;
     };
 
 

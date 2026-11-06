@@ -641,6 +641,13 @@ namespace discamb {
     {
         mCalculator->setAnomalous(anomalous);
     }
+
+    void HcAtomBankStructureFactorCalculator::setEngine4Settings(
+        const sf_engine_data_types::Engine4Settings& settings)
+    {
+        if (auto hc = dynamic_pointer_cast<AnyHcCalculator>(mHcCalculator))
+            hc->setEngine4Settings(settings);
+    }
  
 
     void HcAtomBankStructureFactorCalculator::calculateStructureFactorsAndDerivatives(

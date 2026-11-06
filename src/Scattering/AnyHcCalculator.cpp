@@ -100,6 +100,13 @@ namespace discamb {
             mHcCalculator->set_anomalous_dispersion_per_atom(anomalous);
     }
 
+    void AnyHcCalculator::setEngine4Settings(
+        const sf_engine_data_types::Engine4Settings& settings)
+    {
+        if (mUseImplementationForLargeMolecules)
+            mHcCalculator->setEngine4Settings(settings);
+    }
+
 	void AnyHcCalculator::setN_threads(
 		int n)
 	{

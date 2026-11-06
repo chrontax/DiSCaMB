@@ -37,6 +37,10 @@ namespace discamb{
         HansenCoppens_SF_Engine4();
         ~HansenCoppens_SF_Engine4();
 
+        /** run-time variant (precision, tile size, radial functions) used by
+         *  the SYCL path of calculateSF */
+        void setSettings(const sf_engine_data_types::Engine4Settings &settings);
+
 
         /**
          *  \brief Calculates Hansen-Coppens multipole model structure factors and derivatives
@@ -328,6 +332,7 @@ namespace discamb{
         //int mSphericalTermCalculationMode;
 
         bool mUseIAM;
+        sf_engine_data_types::Engine4Settings mSettings;
         std::vector<std::string> mIamAtomType;
         std::vector<int> mAtomToIamTypeMap;
         std::vector<NGaussianFormFactor> mIamFormFactors;

@@ -57,6 +57,8 @@ namespace discamb {
         virtual void getModelInformation(std::vector<std::pair<std::string, std::string> >& modelInfo) const;
         virtual void setAnomalous(const std::vector<std::complex<double> > & anomalous);
 		virtual void setN_threads(int n);
+        // run-time variant of engine CPU_v4, used with the macromolecular implementation
+        void setEngine4Settings(const sf_engine_data_types::Engine4Settings& settings);
         virtual Crystal const& getCrystal() const { return mCrystal;};
         virtual void calculateStructureFactorsAndDerivatives(
             const std::vector<AtomInCrystal> &atoms,

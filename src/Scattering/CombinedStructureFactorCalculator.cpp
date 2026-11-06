@@ -6,6 +6,24 @@
 using namespace std;
 
 namespace discamb {
+
+    namespace {
+        // A sub-calculator without atoms contributes nothing, but calling it still costs a pass
+        // over all atoms and reflections (e.g. the empty IAM sub-calculator of TAAM). It is
+        // skipped as long as another sub-calculator remains to define the results.
+        bool skipCalculator(
+            const std::vector<std::vector<int> > &calculatorsAtoms,
+            int calculatorIdx)
+        {
+            if (!calculatorsAtoms[calculatorIdx].empty())
+                return false;
+            for (auto const &atoms : calculatorsAtoms)
+                if (!atoms.empty())
+                    return true;
+            return false;
+        }
+    }
+
     CombinedStructureFactorCalculator::CombinedStructureFactorCalculator(
         std::vector<std::shared_ptr<SfCalculator> > &calculators,
         std::vector<std::vector<int> > &atoms)
@@ -76,6 +94,8 @@ namespace discamb {
 
 		for (calculatorIdx = 0; calculatorIdx < nCalculators; calculatorIdx++)
 		{
+			if (skipCalculator(mCalculatorsAtoms, calculatorIdx))
+				continue;
 			for (atomIdx = 0; atomIdx < nAtoms; atomIdx++)
 				atomContribution[atomIdx] = includeAtom[atomIdx] && mCalculatorsAtomsInclusion[calculatorIdx][atomIdx];
 			calculatorFormFactors.assign(nAtoms, 0.0);
@@ -109,6 +129,8 @@ namespace discamb {
 
         for (calculatorIdx = 0; calculatorIdx < nCalculators; calculatorIdx++)
         {
+            if (skipCalculator(mCalculatorsAtoms, calculatorIdx))
+                continue;
             for (atomIdx = 0; atomIdx < nAtoms; atomIdx++)
                 atomContribution[atomIdx] = includeAtom[atomIdx] && mCalculatorsAtomsInclusion[calculatorIdx][atomIdx];
             calculatorFormFactors.assign(nAtoms, 0.0);
@@ -142,6 +164,11 @@ namespace discamb {
 
         for (calculatorIdx = 0; calculatorIdx < nCalculators; calculatorIdx++)
         {
+            if (skipCalculator(mCalculatorsAtoms, calculatorIdx))
+            {
+                mPartialScatteringFactorMultiHkl[calculatorIdx].assign(hkl.size(), 0.0);
+                continue;
+            }
             for (atomIdx = 0; atomIdx < nAtoms; atomIdx++)
                 atomContribution[atomIdx] = countAtomContribution[atomIdx] && mCalculatorsAtomsInclusion[calculatorIdx][atomIdx];
 
@@ -210,6 +237,11 @@ namespace discamb {
         //WallClockTimer timer;
         for (calculatorIdx = 0; calculatorIdx < nCalculators; calculatorIdx++)
         {
+            if (skipCalculator(mCalculatorsAtoms, calculatorIdx))
+            {
+                mPartialScatteringFactorMultiHkl[calculatorIdx].assign(hkl.size(), 0.0);
+                continue;
+            }
             //timer.start();
             //int nAtomsCounted = 0;
             for (atomIdx = 0; atomIdx < nAtoms; atomIdx++)
@@ -255,11 +287,17 @@ namespace discamb {
         int atomIdx, nAtoms = countAtomContribution.size();
         vector<bool> atomContribution;
         SfDerivativesAtHkl partialDerivatives;
+        bool firstCalculator = true;
 
         atomContribution = countAtomContribution;
 
         for (calculatorIdx = 0; calculatorIdx < nCalculators; calculatorIdx++)
         {
+            if (skipCalculator(mCalculatorsAtoms, calculatorIdx))
+            {
+                mPartialScatteringFactorOneHkl[calculatorIdx] = 0.0;
+                continue;
+            }
             for (atomIdx = 0; atomIdx < nAtoms; atomIdx++)
                 atomContribution[atomIdx] = countAtomContribution[atomIdx] && mCalculatorsAtomsInclusion[calculatorIdx][atomIdx];
 
@@ -269,8 +307,11 @@ namespace discamb {
                     mPartialScatteringFactorOneHkl[calculatorIdx],
                     partialDerivatives,
                     atomContribution);
-            if (calculatorIdx == 0)
+            if (firstCalculator)
+            {
                 derivatives = partialDerivatives;
+                firstCalculator = false;
+            }
             else
                 for (atomIdx = 0; atomIdx < nAtoms; atomIdx++)
                 {
