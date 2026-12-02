@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # OS-independent image provisioning, run once at image build time:
-#   1. installs micromamba,
+#   1. installs micromamba into $INSTALL_PREFIX/bin (default /usr/local;
+#      test-wsl.sh runs this script into its per-backend cache),
 #   2. for BUILD_KIND=sycl, installs the intel/llvm DPC++ (SYCL) toolchain release,
 #   3. creates the pyDiSCaMB environment `discamb`.
 # System packages (compiler, git, curl, bzip2, tar) must already be installed.
 set -euo pipefail
 
 : "${MAMBA_ROOT_PREFIX:?}" "${BUILD_KIND:?}" "${TEST_BACKEND:?}"
+INSTALL_PREFIX=${INSTALL_PREFIX:-/usr/local}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+export PATH="$INSTALL_PREFIX/bin:$PATH"
 
 echo "==> Installing micromamba"
 curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/latest \
-    | tar -xj -C /usr/local bin/micromamba
+    | tar -xj -C "$INSTALL_PREFIX" bin/micromamba
 micromamba --version
 
 case "$BUILD_KIND" in

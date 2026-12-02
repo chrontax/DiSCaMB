@@ -12,16 +12,18 @@ backend decides how pyDiSCaMB is built, once per image:
   HIP code is compiled ahead of time; `test-linux.sh` reads the host's GPU
   architectures from `/sys/class/kfd` and passes them as
   `SYCL_TARGETS=amd_gpu_<gfx>[,...]`.
-- `level_zero`: the same for Intel GPUs, integrated (Xe, Tiger Lake and newer)
-  and Arc A/B, through Level Zero on Intel's compute-runtime. Kernels ship as
-  SPIR-V (`spir64`) and are JIT-compiled for the device found, so one build
-  serves every Intel GPU. Integrated Xe and Arc A-series lack FP64 hardware;
-  the images enable the driver's FP64 emulation
+- `level_zero`: the same for Intel Arc A/B GPUs, through Level Zero on Intel's
+  compute-runtime. Kernels ship as SPIR-V (`spir64`) and are JIT-compiled for
+  the device found, so one build serves every Arc GPU. Arc A-series lacks FP64
+  hardware; the images enable the driver's FP64 emulation
   (`OverrideDefaultFP64Settings=1 IGC_EnableDPEmulation=1`), which is slow.
-  Arc B-series and Lunar Lake (Xe2) have native FP64.
+  Arc B-series has native FP64.
 
 Tests that need the SYCL build carry `@pytest.mark.sycl` and are skipped on
 `cpu`.
+
+Only dedicated GPUs are supported, see [Limitations](#limitations). Inside WSL2
+the tests run without docker, see [Running (WSL2)](#running-wsl2).
 
 ## Running (Linux)
 
@@ -46,8 +48,9 @@ NVIDIA Container Toolkit registered with docker, either as the `nvidia` runtime
 CDI spec (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`). The
 script uses whichever is present; it does not use `--gpus all`, which fails on
 Docker 29 without a CDI spec. `hip` needs the amdgpu kernel driver (`/dev/kfd`
-and `/dev/dri` are passed to the container); `level_zero` needs the i915 or xe
-kernel driver (`/dev/dri`). The script installs nothing on the host.
+and the dedicated GPUs' render nodes are passed to the container); `level_zero`
+needs the i915 or xe kernel driver (the Arc GPUs' render nodes are passed). The
+script installs nothing on the host and refuses to run inside WSL2.
 
 The sycl build enables `TAAM_WITH_GPU_IMP_26` so `HansenCoppens_SF_Engine4`
 (engine `CPU_v4`) is compiled. Logs, build
@@ -57,18 +60,63 @@ logs and `junit.xml` land in `testing/results/<timestamp>/<system>-<backend>/`.
 `main`) and swaps the `lib/discamb` submodule for `DISCAMB_REPO@DISCAMB_REF`
 (default chrontax/DiSCaMB `main`).
 
+## Running (WSL2)
+
+Inside an Ubuntu (22.04 or 24.04) WSL2 distro, `test-wsl.sh` runs the same
+build and tests natively, without docker, once per backend usable there. It
+reuses the docker setup: a backend's settings are the `ENV` of its
+`images/ubuntu-<backend>/Dockerfile`, `provision.sh` installs micromamba, DPC++
+and the environment into `~/.cache/discamb-testing/<backend>` (redone only when
+`provision.sh`, `environment.yml` or the DPC++ version change), and
+`run-tests.sh` builds pyDiSCaMB and runs pytest. Results land in
+`testing/results/<timestamp>/ubuntu-<backend>/`, with `provision.log` instead
+of `image-build.log`.
+
+```bash
+lib/discamb/testing/test-wsl.sh                   # every detected backend
+lib/discamb/testing/test-wsl.sh -b cuda           # one backend
+lib/discamb/testing/test-wsl.sh -c /path/cache    # another cache directory
+```
+
+`-p`, `-o`, `-g`, `-d` and `-- pytest-args` work as in `test-linux.sh`.
+
+The script installs no system packages; it checks for them and says what to
+install. GPU drivers are the Windows ones (never install a Linux GPU driver in
+WSL); the distro needs:
+
+| Backend | Ubuntu packages in the WSL distro |
+|---|---|
+| all | `build-essential git curl ca-certificates bzip2 tar` |
+| `cuda` | CUDA toolkit in `/usr/local/cuda` (`cuda-toolkit-12-9` from NVIDIA's `wsl-ubuntu` repository, the version the images use) |
+| `hip` | ROCm 6.4.4 for WSL: `amdgpu-install` 6.4.4, then `sudo amdgpu-install -y --usecase=wsl,rocm --no-dkms` (installs AMD's WSL HSA runtime `hsa-runtime-rocr4wsl-amdgpu`); remove Ubuntu's own `libhsa-runtime64-1` if present, it shadows ROCm's |
+| `level_zero` | `libze1 libze-intel-gpu1 intel-opencl-icd` from `ppa:kobuk-team/intel-graphics`, as in the ubuntu image |
+
+WSL2 has no PCI bus and no per-GPU device node (every GPU is behind
+`/dev/dxg`), so `hip` and `level_zero` are detected from the display adapter
+names Windows reports (`powershell.exe`, needs WSL interop) and count as
+dedicated by name (`Radeon ... RX/PRO`, `Arc(TM) A/B...`); `hip` takes its
+`SYCL_TARGETS` from `rocminfo`. `cuda` is detected with `nvidia-smi` (in
+`/usr/lib/wsl/lib`). Keep the tree, the results and the cache in the WSL
+filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
+
 ## Layout
 
 - `test-linux.sh` detects the usable backends and runs one container per
   `images/<system>-<backend>` image.
+- `test-wsl.sh` detects the usable backends inside WSL2 and runs
+  `provision.sh` and `run-tests.sh` natively with each backend's ubuntu image
+  settings.
 - `images/<system>-<backend>/Dockerfile` holds the system packages and base
   image and sets `TEST_BACKEND` and `BUILD_KIND` (`native` or `sycl`). cuda
   build args: `CUDA_VERSION` (default 12.9.2), `DPCPP_VERSION` (default v6.3.0).
 - `images/common/provision.sh` installs micromamba, for sycl images the DPC++
-  release, and the `discamb` environment (`environment.yml`) at image build time.
+  release, and the `discamb` environment (`environment.yml`) at image build time;
+  `test-wsl.sh` runs it into its cache (`INSTALL_PREFIX`, default `/usr/local`).
 - `images/common/run-tests.sh` is the container entrypoint. It builds pyDiSCaMB
   once according to `BUILD_KIND`, checks that it imports and (sycl) that the
   SYCL runtime sees a backend device, then runs pytest over `tests/`.
+  `test-wsl.sh` runs it natively with `WORK_DIR`, `RESULTS_DIR` and
+  `SOURCE_DIR` set (defaults: the container's `/work`, `/results`, `/src`).
 - `images/common/env-exec cmd...` runs a command in the `discamb` environment.
 - `tests/conftest.py` provides fixtures for tests: `run_in_env(script)` runs
   Python in the test environment (timed); also `backend`, `build`, `system`,
@@ -76,9 +124,12 @@ logs and `junit.xml` land in `testing/results/<timestamp>/<system>-<backend>/`.
 - `tests/tools.py` holds diagnostics importable from tests. `GpuMemoryProfiler`
   samples GPU memory every 10 ms from the source of the detected backend
   (`cuda` -> `nvidia-smi --query-gpu=memory.used --loop-ms=10`; `hip` ->
-  amdgpu sysfs `mem_info_vram_used + mem_info_gtt_used`; `level_zero` -> the
-  `drm-total-*` fdinfo of every i915/xe client in the container, since Intel
-  exposes no device-wide figure for integrated or Arc GPUs):
+  amdgpu sysfs `mem_info_vram_used` of the GPUs passed to the container;
+  `level_zero` -> the `drm-total-*` fdinfo of every i915/xe client in the
+  container, since Intel exposes no device-wide figure for Arc GPUs). Under
+  WSL2 (`DISCAMB_TEST_PLATFORM=wsl`) only `cuda` has a source; for the others
+  the profiler raises `MemoryProfilingUnavailable` and memory assertions are
+  skipped with that reason:
 
   ```python
   from tools import GpuMemoryProfiler
@@ -97,11 +148,38 @@ logs and `junit.xml` land in `testing/results/<timestamp>/<system>-<backend>/`.
   tool does not work; `stop()` raises if the profiled window was too short for
   the sampler to produce a reading (vendor tools need ~0.1 s to start).
 
+## Limitations
+
+- Dedicated GPUs only. Integrated GPUs are not supported and are skipped with a
+  warning: on Linux AMD APUs (KFD reports `local_mem_size 0` for them) and
+  Intel iGPUs (always at PCI `0000:00:02.0`); on WSL2 a GPU counts as dedicated
+  by its Windows name. Engine4 is FP64-heavy and integrated GPUs have little
+  memory bandwidth and FP64 throughput for it.
+- FP64 is required. Consumer GPUs run it at a fraction of FP32 speed (NVIDIA
+  GeForce 1/64, Radeon RX 1/16 to 1/32), and Arc A-series only emulates it, so
+  speed comparisons mean most on data-centre or workstation GPUs.
+- `hip` is pinned to ROCm 6.4.4 and the prebuilt DPC++ v6.3.0, the newest
+  release with a HIP adapter (it links `libamdhip64.so.6`); DPC++ is never
+  built from source. GPUs ROCm 6.4 does not support cannot be tested.
+- Docker tests run on Linux machines only; WSL2 runs natively and only on
+  Ubuntu, so it tests one system, the distro's, with the toolkit and runtime
+  versions installed in it (the docker images pin them).
+- `hip` on WSL2 uses AMD's legacy WSL runtime for ROCm 6.4.4, which AMD
+  supports on Radeon RX 7000/9000 and PRO W7000 series only. AMD's current WSL
+  route (librocdxg) needs ROCm 7.1+, which the prebuilt HIP adapter cannot use.
+- WSL2 cannot hide a GPU: with an Intel iGPU and an Arc GPU both present, Level
+  Zero sees both.
+- WSL2 has no GPU memory source for `hip` and `level_zero` (see `tools.py`);
+  their memory assertions are skipped there.
+- Windows-native runs (no WSL) are not implemented yet.
+
 ## Adding a backend
 
-Add `detect_<backend>` and `docker_gpu_args_<backend>` to `test-linux.sh`,
-append the backend to `SUPPORTED_BACKENDS`, and add
+Add `detect_<backend>` and `docker_gpu_args_<backend>` to `test-linux.sh` and
+`detect_<backend>` to `test-wsl.sh`, each accepting only dedicated GPUs,
+append the backend to `SUPPORTED_BACKENDS` in both, and add
 `images/<system>-<backend>/Dockerfile` setting `TEST_BACKEND` (the SYCL
 `ONEAPI_DEVICE_SELECTOR` backend name), `BUILD_KIND=sycl` and `SYCL_TARGETS`. For memory
 profiling, add a `_MemorySampler` subclass to `tests/tools.py` (backend name,
-vendor tool, command, line parser) and list it in `SAMPLERS`.
+vendor tool, platforms it works on, command, line parser) and list it in
+`SAMPLERS`.
