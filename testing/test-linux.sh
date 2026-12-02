@@ -5,6 +5,8 @@
 # Installs nothing on the host; requires docker and, for CUDA, the NVIDIA
 # driver plus NVIDIA Container Toolkit; for hip the amdgpu kernel driver
 # (/dev/kfd); for level_zero the i915 or xe kernel driver (/dev/dri).
+# Integrated GPUs are not supported and never passed to containers. Linux
+# machines only; inside WSL2 use test-wsl.sh.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -84,49 +86,66 @@ hip_gpu_args=()
 
 # HIP code is compiled ahead of time, so the container gets the host's GPU
 # architectures as SYCL_TARGETS (amd_gpu_<gfx>, one per distinct GPU).
+# Integrated GPUs (APUs) report local_mem_size 0 and are skipped; only the
+# dedicated GPUs' render nodes are passed.
 detect_hip() {
-    local -a archs=()
-    local props v targets
+    local -a archs=() nodes=()
+    local props v mem minor integrated=0 targets
     if [ -e /dev/kfd ]; then
         for props in /sys/class/kfd/kfd/topology/nodes/*/properties; do
             [ -r "$props" ] || continue
-            v=$(awk '$1 == "gfx_target_version" { print $2 }' "$props")
-            if [ "${v:-0}" -gt 0 ]; then archs+=("$(gfx_name "$v")"); fi
+            read -r v mem minor < <(awk '$1 == "gfx_target_version" { v = $2 }
+                $1 == "local_mem_size" { m = $2 } $1 == "drm_render_minor" { r = $2 }
+                END { print v + 0, m + 0, r + 0 }' "$props")
+            [ "$v" -gt 0 ] || continue
+            if [ "$mem" = 0 ]; then integrated=1; continue; fi
+            archs+=("$(gfx_name "$v")")
+            nodes+=(--device "/dev/dri/renderD$minor")
         done
     fi
     if [ ${#archs[@]} -eq 0 ]; then
-        if pci_vendor_present 1002; then
+        if [ "$integrated" = 1 ]; then
+            warn "only an integrated AMD GPU found; integrated GPUs are not supported; skipping hip"
+        elif pci_vendor_present 1002; then
             warn "AMD GPU found on PCI bus but /dev/kfd shows no GPU (amdgpu driver missing?); skipping hip"
         fi
         return 1
     fi
     mapfile -t archs < <(printf '%s\n' "${archs[@]}" | sort -u)
     targets=$(printf 'amd_gpu_%s,' "${archs[@]}")
-    hip_gpu_args=(--device /dev/kfd --device /dev/dri -e "SYCL_TARGETS=${targets%,}")
+    hip_gpu_args=(--device /dev/kfd "${nodes[@]}" -e "SYCL_TARGETS=${targets%,}")
     log "hip: GPU architectures ${archs[*]}"
 }
 
 docker_gpu_args_hip() { printf '%s\n' "${hip_gpu_args[@]}"; }
 
-# Intel GPUs (integrated and Arc) driven by i915 or xe.
+level_zero_gpu_args=()
+
+# Arc GPUs driven by i915 or xe; the integrated GPU, which Intel always places
+# at PCI address 0000:00:02.0, is skipped. Only the Arc render nodes are passed.
 detect_level_zero() {
-    local dev driver found=0
+    local dev driver pci found=0 integrated=0
     for dev in /sys/class/drm/renderD*/device; do
         [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x8086 ] || continue
         driver=$(basename "$(readlink -f "$dev/driver")")
+        pci=$(basename "$(readlink -f "$dev")")
+        if [ "$pci" = 0000:00:02.0 ]; then integrated=1; continue; fi
         case "$driver" in
-            i915|xe) found=1; log "level_zero: Intel GPU $(basename "$(readlink -f "$dev")") ($driver)" ;;
+            i915|xe) found=1; log "level_zero: Intel GPU $pci ($driver)"
+                level_zero_gpu_args+=(--device "/dev/dri/$(basename "$(dirname "$dev")")") ;;
         esac
     done
     if [ "$found" = 0 ]; then
-        if pci_vendor_present 8086; then
+        if [ "$integrated" = 1 ]; then
+            warn "only an integrated Intel GPU found; integrated GPUs are not supported; skipping level_zero"
+        elif pci_vendor_present 8086; then
             warn "Intel GPU found on PCI bus but no i915/xe render node; skipping level_zero"
         fi
         return 1
     fi
 }
 
-docker_gpu_args_level_zero() { printf '%s\n' --device /dev/dri; }
+docker_gpu_args_level_zero() { printf '%s\n' "${level_zero_gpu_args[@]}"; }
 
 detect_cpu() { return 0; }
 docker_gpu_args_cpu() { :; }
@@ -152,6 +171,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+    die "running inside WSL2: docker tests run on Linux machines only; use test-wsl.sh"
+fi
 command -v docker >/dev/null || die "docker is not installed"
 docker info >/dev/null 2>&1 || die "cannot talk to the docker daemon"
 

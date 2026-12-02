@@ -2,10 +2,15 @@
 
 ``GpuMemoryProfiler`` samples GPU memory between ``start()`` and ``stop()``
 every ``DEFAULT_INTERVAL_MS`` milliseconds with the source of the backend it
-detects: cuda -> ``nvidia-smi``; hip -> amdgpu sysfs (VRAM + GTT in use);
+detects: cuda -> ``nvidia-smi``; hip -> amdgpu sysfs (VRAM in use);
 level_zero -> DRM fdinfo of the i915/xe clients in this container. ``start()`` takes a one-shot reading as
 the baseline and fails there if the tool does not work; ``stop()`` returns a
 ``MemoryProfile`` holding the peak and the mean of the samples, in MiB.
+
+Under WSL2 (``DISCAMB_TEST_PLATFORM=wsl``, set by test-wsl.sh) only cuda has a
+source: amdgpu sysfs and DRM fdinfo belong to Linux kernel drivers, which WSL2
+GPUs do not use. There ``GpuMemoryProfiler`` raises
+``MemoryProfilingUnavailable`` for the other backends.
 """
 
 from __future__ import annotations
@@ -39,9 +44,14 @@ class MemoryProfile:
         return self.peak_mib - self.baseline_mib
 
 
+class MemoryProfilingUnavailable(RuntimeError):
+    """No GPU memory source exists for this backend on this platform."""
+
+
 class _MemorySampler:
     backend = ""
     tool = ""
+    platforms: Tuple[str, ...] = ("linux", "wsl")
 
     def __init__(self, device: int, interval_ms: int) -> None:
         self.device = device
@@ -193,15 +203,22 @@ MIB = 1024 * 1024
 
 
 def _amdgpu_devices() -> List[str]:
+    # sysfs lists every GPU of the host; only the dedicated GPUs' render nodes
+    # are passed to the container.
     return sorted(
         os.path.dirname(path)
         for path in glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")
+        if any(
+            os.path.exists(os.path.join("/dev/dri", os.path.basename(node)))
+            for node in glob.glob(os.path.join(os.path.dirname(path), "drm", "renderD*"))
+        )
     )
 
 
 class AmdgpuSysfsSampler(_PollingSampler):
     backend = "hip"
     tool = "amdgpu sysfs"
+    platforms = ("linux",)
 
     @classmethod
     def available(cls) -> bool:
@@ -211,12 +228,8 @@ class AmdgpuSysfsSampler(_PollingSampler):
         devices = _amdgpu_devices()
         if self.device >= len(devices):
             raise RuntimeError(f"no amdgpu device {self.device} (found {devices})")
-        used = 0
-        # GTT too: integrated GPUs place most buffers in system memory.
-        for name in ("mem_info_vram_used", "mem_info_gtt_used"):
-            with open(os.path.join(devices[self.device], name)) as f:
-                used += int(f.read())
-        return used / MIB
+        with open(os.path.join(devices[self.device], "mem_info_vram_used")) as f:
+            return int(f.read()) / MIB
 
 
 _FDINFO_UNITS = {"": 1, "KiB": 1024, "MiB": MIB, "GiB": 1024 * MIB}
@@ -227,11 +240,12 @@ class IntelFdinfoSampler(_PollingSampler):
 
     Neither driver exposes device-wide usage, and xpu-smi covers only data
     centre GPUs, so per-client DRM fdinfo is the one source that works for
-    integrated and Arc GPUs alike. ``device`` is ignored.
+    Arc GPUs. ``device`` is ignored.
     """
 
     backend = "level_zero"
     tool = "DRM fdinfo"
+    platforms = ("linux",)
 
     @classmethod
     def available(cls) -> bool:
@@ -288,6 +302,12 @@ def detect_backend() -> str:
 def _sampler_type(backend: str) -> Type[_MemorySampler]:
     for sampler in SAMPLERS:
         if sampler.backend == backend:
+            platform = os.environ.get("DISCAMB_TEST_PLATFORM", "linux")
+            if platform not in sampler.platforms:
+                raise MemoryProfilingUnavailable(
+                    f"{sampler.tool} (the {backend} GPU memory source) does not "
+                    f"exist on {platform}"
+                )
             return sampler
     supported = ", ".join(sampler.backend for sampler in SAMPLERS)
     raise RuntimeError(
