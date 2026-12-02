@@ -62,7 +62,7 @@ logs and `junit.xml` land in `testing/results/<timestamp>/<system>-<backend>/`.
 
 ## Running (WSL2)
 
-Inside an Ubuntu (22.04 or 24.04) WSL2 distro, `test-wsl.sh` runs the same
+Inside an Ubuntu 24.04 WSL2 distro, `test-wsl.sh` runs the same
 build and tests natively, without docker, once per backend usable there. It
 reuses the docker setup: a backend's settings are the `ENV` of its
 `images/ubuntu-<backend>/Dockerfile`, `provision.sh` installs micromamba, DPC++
@@ -164,6 +164,11 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
 - Docker tests run on Linux machines only; WSL2 runs natively and only on
   Ubuntu, so it tests one system, the distro's, with the toolkit and runtime
   versions installed in it (the docker images pin them).
+- WSL2 needs Ubuntu 24.04, the system of the ubuntu images; `test-wsl.sh`
+  refuses others. The prebuilt DPC++ v7.2.0 breaks on newer releases (glibc
+  2.42+, Ubuntu 25.10 and 26.04): its `libumf.so.1` uses `modff` without
+  linking `libm`, and `sycl-ls` aborts with "Relink libumf.so.1 with libm.so.6
+  for IFUNC symbol modff".
 - `hip` on WSL2 uses AMD's legacy WSL runtime for ROCm 6.4.4, which AMD
   supports on Radeon RX 7000/9000 and PRO W7000 series only. AMD's current WSL
   route (librocdxg) needs ROCm 7.1+, which the prebuilt HIP adapter cannot use.

@@ -166,8 +166,12 @@ done
 grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null \
     || die "not running inside WSL2; on Linux use test-linux.sh"
 os_release() { sed -n "s/^$1=//p" /etc/os-release | tr -d '"'; }
-[ "$(os_release ID)" = ubuntu ] \
-    || die "only Ubuntu is supported on WSL2 (this distro: $(os_release PRETTY_NAME))"
+# Ubuntu 24.04 only, the system of the ubuntu docker images: the prebuilt DPC++
+# releases fail on newer glibc (from 2.42, Ubuntu 25.10 and 26.04, libumf.so.1,
+# which uses modff without linking libm, aborts sycl-ls with "Relink
+# libumf.so.1 with libm.so.6 for IFUNC symbol modff").
+[ "$(os_release ID) $(os_release VERSION_ID)" = "ubuntu 24.04" ] \
+    || die "only Ubuntu 24.04 is supported on WSL2 (this distro: $(os_release PRETTY_NAME)); install it with: wsl --install Ubuntu-24.04"
 
 missing=()
 for tool in curl tar bzip2 git gcc g++ make; do
