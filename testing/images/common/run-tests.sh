@@ -4,8 +4,13 @@
 # $SYCL_TARGETS), checks that it imports and, for sycl, that the SYCL runtime
 # sees a $TEST_BACKEND device, then runs pytest over lib/discamb/testing/tests.
 #
+# test-wsl.sh runs it natively, outside a container, with the paths below set.
+#
 # Inputs (environment):
-#   SOURCE_MODE    local (default): copy the pyDiSCaMB tree mounted at /src
+#   WORK_DIR       where the source is copied and built (default /work)
+#   RESULTS_DIR    where results go (default /results)
+#   SOURCE_DIR     the pyDiSCaMB tree for SOURCE_MODE=local (default /src)
+#   SOURCE_MODE    local (default): copy the pyDiSCaMB tree at $SOURCE_DIR
 #                  git: clone PYDISCAMB_REPO@PYDISCAMB_REF and replace the
 #                       lib/discamb submodule with DISCAMB_REPO@DISCAMB_REF
 #   PYTEST_ARGS    extra arguments passed to pytest (word-split)
@@ -22,11 +27,12 @@ DISCAMB_REF=${DISCAMB_REF:-main}
 PYTEST_ARGS=${PYTEST_ARGS:-}
 DEBUG=${DEBUG:-0}
 
-ENV_EXEC=/opt/discamb-testing/env-exec
+ENV_EXEC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/env-exec"
 ENV_PREFIX="$MAMBA_ROOT_PREFIX/envs/discamb"
-SRC=/work/src
-BUILD=/work/build
-RESULTS=/results
+SOURCE_DIR=${SOURCE_DIR:-/src}
+SRC=${WORK_DIR:-/work}/src
+BUILD=${WORK_DIR:-/work}/build
+RESULTS=${RESULTS_DIR:-/results}
 SETUP_LOG="$RESULTS/setup.log"
 TAG="$TEST_SYSTEM-$TEST_BACKEND"
 
@@ -57,10 +63,10 @@ trap fix_results_owner EXIT
 prepare_source() {
     case "$SOURCE_MODE" in
         local)
-            [ -f /src/pyproject.toml ] || die "no pyDiSCaMB tree mounted at /src"
-            log "copying local source tree from /src"
+            [ -f "$SOURCE_DIR/pyproject.toml" ] || die "no pyDiSCaMB tree at $SOURCE_DIR"
+            log "copying local source tree from $SOURCE_DIR"
             mkdir -p "$SRC"
-            tar -C /src \
+            tar -C "$SOURCE_DIR" \
                 --exclude=./build \
                 --exclude=./lib/discamb/build \
                 --exclude=./lib/discamb/testing/results \
