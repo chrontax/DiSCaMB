@@ -131,18 +131,68 @@ def _compiler(build_dir: Path) -> str:
     return f"{path}: {_cmd(path, '--version').splitlines()[0]}"
 
 
+def _rocminfo_gpu(out: str) -> str:
+    """'<marketing name>, <gfx>' of the first GPU agent rocminfo lists."""
+    for agent in out.split("\nAgent ")[1:]:
+        fields: dict = {}
+        for line in agent.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields.setdefault(key.strip(), value.strip())  # first: nested ISA blocks repeat Name
+        if fields.get("Device Type") == "GPU":
+            return ", ".join(v for v in (fields.get("Marketing Name"), fields.get("Name")) if v)
+    return ""
+
+
+def _xpu_smi_gpu(out: str) -> str:
+    """Device name from an ``xpu-smi discovery -d 0`` table."""
+    for line in out.splitlines():
+        _, sep, value = line.partition("Device Name:")
+        if sep:
+            return value.split("|")[0].strip()
+    return ""
+
+
+def _sycl_ls_gpu(out: str, backend: str) -> str:
+    """'<device>, <arch or driver version>' of the first ``[<backend>:gpu]``
+    line, e.g. ``[hip:gpu][hip:0] AMD HIP BACKEND, AMD Radeon RX 7900 XTX
+    gfx1100 [HIP 60443.48]`` -> 'AMD Radeon RX 7900 XTX, gfx1100'."""
+    for line in out.splitlines():
+        m = re.match(rf"\[{backend}:gpu\]\[[^\]]*\]\s*(?:[^,]*,\s*)?(.*?)\s*(?:\[[^\]]*\])?\s*$", line.strip())
+        if m and m.group(1):
+            device, _, last = m.group(1).rpartition(" ")
+            return f"{device}, {last}" if device else last
+    return ""
+
+
+def _gpu(backend: str) -> str:
+    """The GPU as the backend's own tool reports it (nvidia-smi, rocminfo,
+    xpu-smi), else as sycl-ls lists it; the device name comes first."""
+    gpu = ""
+    if backend == "cuda":
+        gpu = _cmd(
+            "nvidia-smi",
+            "--query-gpu=name,driver_version,memory.total,clocks.sm,clocks.max.sm,temperature.gpu,power.draw",
+            "--format=csv,noheader",
+        )
+    elif backend == "hip":
+        gpu = _rocminfo_gpu(_cmd(shutil.which("rocminfo") or "/opt/rocm/bin/rocminfo"))
+    elif backend == "level_zero":
+        gpu = _xpu_smi_gpu(_cmd("xpu-smi", "discovery", "-d", "0"))
+    dpcpp, env_exec = os.environ.get("DPCPP_ROOT"), os.environ.get("DISCAMB_TEST_ENV_EXEC")
+    if not gpu and dpcpp and env_exec:
+        gpu = _sycl_ls_gpu(_cmd(env_exec, f"{dpcpp}/bin/sycl-ls"), backend)
+    return gpu
+
+
 @pytest.fixture(scope="module")
-def metadata(source_dir, build_dirs, build, system):
+def metadata(source_dir, build_dirs, build, system, backend):
     cpu = next(
         (line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
          if line.startswith("model name")),
         platform.processor(),
     )
-    gpu = _cmd(
-        "nvidia-smi",
-        "--query-gpu=name,driver_version,memory.total,clocks.sm,clocks.max.sm,temperature.gpu,power.draw",
-        "--format=csv,noheader",
-    )
+    gpu = _gpu(backend)
     return {
         "system": system,
         "build": build,
@@ -697,6 +747,8 @@ def test_ms2_largest_job_that_fits(calc, sycl_warmup, backend, report):
     runs."""
     from test_set5_optimal_plan import HOG
 
+    if backend != "cuda":
+        pytest.skip("the memory hog (HOG) allocates through libcuda: CUDA backend only")
     unavailable = _gpu_memory_unavailable()
     if unavailable:
         pytest.skip(f"MS2 needs GPU memory, not measured: {unavailable}")
@@ -739,5 +791,3 @@ def test_ms2_largest_job_that_fits(calc, sycl_warmup, backend, report):
             "largest_ok_reflections": lo, "smallest_failing_reflections": hi, "attempts": trace})
     assert last_error is not None, "no attempt failed: the squeeze did not limit the job"
     assert last_error["returncode"] > 0 and "Error" in last_error["message"], last_error
-    if backend != "cuda":
-        pytest.skip("the memory hog (HOG) allocates through libcuda: CUDA backend only")
