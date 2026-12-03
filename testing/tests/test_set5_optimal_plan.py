@@ -343,12 +343,15 @@ E7_LEFT_MIB = (2048, 512, 256, 128, 64, 0)
 
 
 @BY_VARIANT
-def test_e7_job_larger_than_free_device_memory(calc, sycl_warmup, source_dir, variant, report):
+def test_e7_job_larger_than_free_device_memory(calc, sycl_warmup, source_dir, backend, variant, report):
     """Another process takes all device memory but E7_LEFT_MIB, then M1 with
     gradients runs. Each run must either finish with the same F as without
     the squeeze, or stop with a Python exception: never a crash (signal,
     std::terminate) and never wrong numbers. The smallest margins must fail."""
     import os
+
+    if backend != "cuda":
+        pytest.skip("the memory hog (HOG) allocates through libcuda: CUDA backend only")
 
     model = models.m1(source_dir, "xray")
     hkl = structures.miller_indices(model.xrs(), models.M1_D_MIN, anomalous_flag=True)

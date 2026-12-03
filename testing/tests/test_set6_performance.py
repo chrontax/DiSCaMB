@@ -688,7 +688,7 @@ MS2_RANGE = (100_000, 20_000_000)
 
 
 @pytest.mark.sycl
-def test_ms2_largest_job_that_fits(calc, sycl_warmup, report):
+def test_ms2_largest_job_that_fits(calc, sycl_warmup, backend, report):
     """MS2: another process leaves the context's needs plus MS2_MARGIN_MIB
     of device memory free; bisection finds the largest reflection count (1k
     atoms, GPU-MIX, F) that still runs, and checks that the next larger one
@@ -739,3 +739,5 @@ def test_ms2_largest_job_that_fits(calc, sycl_warmup, report):
             "largest_ok_reflections": lo, "smallest_failing_reflections": hi, "attempts": trace})
     assert last_error is not None, "no attempt failed: the squeeze did not limit the job"
     assert last_error["returncode"] > 0 and "Error" in last_error["message"], last_error
+    if backend != "cuda":
+        pytest.skip("the memory hog (HOG) allocates through libcuda: CUDA backend only")
