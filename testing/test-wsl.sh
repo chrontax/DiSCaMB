@@ -279,6 +279,7 @@ run_backend() {
     log "[$tag] running tests"
     run_logged "$tag" "$result_dir/run.log" 1 env \
         WORK_DIR="$prefix/work" RESULTS_DIR="$result_dir" SOURCE_DIR="$PYDISCAMB_DIR" \
+        CACHE="$prefix/cache" \
         DISCAMB_TEST_PLATFORM=wsl TEST_SYSTEM=ubuntu SOURCE_MODE="$SOURCE_MODE" \
         PYTEST_ARGS="${pytest_args[*]}" DEBUG="$DEBUG" \
         "$COMMON_DIR/run-tests.sh"
