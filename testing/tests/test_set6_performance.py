@@ -36,7 +36,7 @@ import metrics
 import models
 import structures
 from sf import CPU_FP64, GPU_FP64, GPU_MIX, GPU_MIX_RADIAL_FP64, INTERMEDIATE, Model, Variant, random_dtarget
-from tools import GpuMemoryProfiler
+from tools import GpuMemoryProfiler, MemoryProfilingUnavailable
 
 REPEATS = int(os.environ.get("DISCAMB_PERF_REPEATS", "5"))
 REGRESSION = 1.10
@@ -171,10 +171,22 @@ def _baseline_check(cache_dir, key, medians):
     return previous, regressions
 
 
+def _gpu_memory_unavailable():
+    """Why GPU memory cannot be sampled for this backend on this platform
+    (tools.MemoryProfilingUnavailable, e.g. hip and level_zero under WSL2), or
+    None when it can."""
+    try:
+        GpuMemoryProfiler()
+    except MemoryProfilingUnavailable as error:
+        return str(error)
+    return None
+
+
 def _timed(calc, model, hkl, variant, ops, check=True):
-    """One worker process timing ``ops``, with GPU memory sampled for GPU builds."""
+    """One worker process timing ``ops``, with GPU memory sampled for GPU builds
+    where the platform has a GPU memory source."""
     dtarget = random_dtarget(len(hkl), models.SEED)
-    profiler = GpuMemoryProfiler() if variant.build == "test" else None
+    profiler = GpuMemoryProfiler() if variant.build == "test" and not _gpu_memory_unavailable() else None
     if profiler:
         profiler.start()
     try:
@@ -215,6 +227,8 @@ def _run(name, table, variant, calc, source_dir, cache_dir, metadata, report):
             "peak": gpu.peak_mib, "mean": gpu.mean_mib, "baseline": gpu.baseline_mib,
             "peak_above_baseline": gpu.peak_above_baseline_mib, "samples": gpu.samples,
         }
+    elif variant.build == "test":
+        out["gpu_memory_unavailable"] = _gpu_memory_unavailable()
     _TIMINGS[(name, table, variant.name)] = out
     report(out)
     if gpu:
@@ -334,6 +348,10 @@ def _ms1(points, x_key):
 def test_ps3_ms1_scaling_with_atoms(calc, sycl_warmup, sizes, report):
     """PS3 and MS1: dispersed tyrosines in P1, 35k reflections, atoms varied."""
     points = _ps3_atoms(calc, sizes)
+    unavailable = _gpu_memory_unavailable()
+    if unavailable:
+        report({"points": points, "gpu_memory_unavailable": unavailable})
+        pytest.skip(f"MS1 needs GPU memory, not measured: {unavailable}")
     report({"points": points, "ms1": _ms1(points, "atoms")})
     for name, pts in points.items():
         assert all(p["gpu_memory_peak_above_baseline_mib"] > 0 for p in pts), name
@@ -345,6 +363,10 @@ def test_ps3_ms1_scaling_with_atoms(calc, sycl_warmup, sizes, report):
 def test_ps3_ms1_scaling_with_reflections(calc, sycl_warmup, sizes, report):
     """PS3 and MS1: 1k atoms of dispersed tyrosines in P1, reflections varied."""
     points = _ps3_reflections(calc, sizes)
+    unavailable = _gpu_memory_unavailable()
+    if unavailable:
+        report({"points": points, "gpu_memory_unavailable": unavailable})
+        pytest.skip(f"MS1 needs GPU memory, not measured: {unavailable}")
     report({"points": points, "ms1": _ms1(points, "reflections")})
     for name, pts in points.items():
         assert all(p["gpu_memory_peak_above_baseline_mib"] > 0 for p in pts), name
@@ -674,6 +696,10 @@ def test_ms2_largest_job_that_fits(calc, sycl_warmup, report):
     compared with the prediction from the bytes per reflection of two free
     runs."""
     from test_set5_optimal_plan import HOG
+
+    unavailable = _gpu_memory_unavailable()
+    if unavailable:
+        pytest.skip(f"MS2 needs GPU memory, not measured: {unavailable}")
 
     env_exec = os.environ["DISCAMB_TEST_ENV_EXEC"]
     xrs = structures.dispersed_tyrosines(PS3_FIXED_ATOMS, seed=models.SEED)
