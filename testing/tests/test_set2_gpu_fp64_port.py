@@ -1,6 +1,7 @@
 """Set 2 = step 2 of the test plan: the current GPU-FP64 port (G1-G6).
 
-G1  GPU-FP64 vs CPU-FP64, F and gradients, full set and subsets, M1-M3
+G1  GPU-FP64 vs CPU-FP64, F and gradients, full set and subsets, M1-M3;
+    F and all gradients on T5 (6IPU, P2_1 2_1 2_1, 2 A)
 G2  repeated calls give the same result
 G3  derivatives that were not requested are zero
 G4  dT/dF_calc convention: matches CPU-FP64, not the conjugated input
@@ -10,6 +11,8 @@ All gradients use the far-from-minimum state (random dT/dF_calc, spec 5.3).
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -157,6 +160,40 @@ def test_g1_m2_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
         "e_h": metrics.summary(e),
         "e_h_2A": metrics.summary(e[:n2]),
         "e_h_sample": metrics.summary(e[n2:]),
+        "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
+        "worst": metrics.worst(hkl, e),
+        "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all"), sumsq_g),
+        "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s, "sumsq_k20": sumsq.wall_s},
+    }
+    report(r)
+    assert metrics.all_finite(*gpu.arrays.values())
+    assert r["e_h"]["max"] <= PORT_TOL
+    for group, entry in r["gradients"].items():
+        assert entry["r_g"] <= PORT_TOL, (group, entry)
+
+
+def test_g1_t5_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
+    """G1 on T5 (6IPU in P2_1 2_1 2_1, 2 A), F and all gradients: the 6IPU
+    CPU vs GPU check test_6ipu_sycl_matches_cpu made before set 6 replaced it."""
+    xrs = structures.from_pdb(Path(source_dir) / "scripts/examples/6IPU/6IPU.pdb")
+    model = Model.of("T5", xrs)
+    hkl = structures.miller_indices(xrs, models.M2_D_MIN)
+    dtarget = random_dtarget(len(hkl), models.SEED)
+    ops = [{"op": "gradients", "name": "all", "dtarget": "dt"}]
+    ref = calc.run(CPU_FP64, model, hkl, ops, {"dt": dtarget})
+    gpu = calc.run(GPU_FP64, model, hkl, ops, {"dt": dtarget})
+    sumsq = calc.run(
+        GPU_FP64, model, hkl,
+        [{"op": "sumsq", "name": "s", "dtarget": "dt", "k": SUMSQ_K, "seed": models.SEED}],
+        {"dt": dtarget}, cache=True,
+    )
+    sumsq_g = {k: sumsq[f"s.{k}"] for k in ("site", "adp", "occ")}
+    sumsq_g["adp_sizes"] = ref["all.adp_sizes"]
+    e = metrics.e_h(gpu["all.f"], ref["all.f"], metrics.sum_f_squared(xrs, hkl, model.table))
+    r = {
+        "reflections": int(len(hkl)),
+        "atoms": int(xrs.scatterers().size()),
+        "e_h": metrics.summary(e),
         "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
         "worst": metrics.worst(hkl, e),
         "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all"), sumsq_g),
