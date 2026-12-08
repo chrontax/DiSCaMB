@@ -162,7 +162,7 @@ run_tests() {
 }
 
 mkdir -p "$RESULTS"
-log "build: $BUILD_KIND${DPCPP_VERSION:+ (DPC++ $DPCPP_VERSION)}, source mode: $SOURCE_MODE"
+log "build: $BUILD_KIND${DPCPP_URL:+ (DPC++ ${DPCPP_URL##*/})}, source mode: $SOURCE_MODE"
 prepare_source
 build_discamb
 check_build

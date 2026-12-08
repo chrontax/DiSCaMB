@@ -1,11 +1,12 @@
 # Rocky Linux + CUDA test image. Build context: testing/images/
-ARG CUDA_VERSION=12.9.2
-FROM nvidia/cuda:${CUDA_VERSION}-devel-rockylinux9
+# NVIDIA publishes Rocky Linux 10 images only for CUDA 13.x.
+# DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below.
+ARG CUDA_VERSION=13.4.3
+FROM nvidia/cuda:${CUDA_VERSION}-devel-rockylinux10
 
-ARG DPCPP_VERSION=v7.2.0
 ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
     DPCPP_ROOT=/opt/dpcpp \
-    DPCPP_VERSION=${DPCPP_VERSION} \
+    DPCPP_URL=https://github.com/chrontax/DiSCaMB/releases/download/toolchain-b76d4c434346735e16e94fa28b7db7e9f0b42afd/b76d4c434346735e16e94fa28b7db7e9f0b42afd-CU13.5-RocM10.2-static-noble.tar.zst \
     TEST_SYSTEM=rocky \
     TEST_BACKEND=cuda \
     BUILD_KIND=sycl \
@@ -13,10 +14,14 @@ ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 RUN dnf install -y --allowerasing \
-        gcc gcc-c++ make git curl ca-certificates bzip2 tar findutils \
+        gcc gcc-c++ make git curl ca-certificates bzip2 tar zstd findutils \
     && dnf clean all
 
-# Heavy, rarely changing layer: micromamba, DPC++ and the environment.
+# Own layer, so changes to the environment do not download DPC++ again.
+COPY common/install-toolchain.sh /opt/discamb-testing/
+RUN /opt/discamb-testing/install-toolchain.sh "$DPCPP_URL" "$DPCPP_ROOT"
+
+# Heavy, rarely changing layer: micromamba and the environment.
 COPY common/provision.sh common/environment.yml /opt/discamb-testing/
 RUN /opt/discamb-testing/provision.sh
 

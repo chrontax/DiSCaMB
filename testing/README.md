@@ -8,7 +8,7 @@ backend decides how pyDiSCaMB is built, once per image:
 - `cuda`: SYCL build with DPC++ for NVIDIA GPUs. It runs Engine4 (`CPU_v4`) on
   the GPU and, from the same build, the CPU engines (`CPU` = Engine3), so CPU vs
   GPU comparisons happen inside this container.
-- `hip`: the same for AMD GPUs through DPC++'s HIP adapter (ROCm 6.4 runtime).
+- `hip`: the same for AMD GPUs through DPC++'s HIP adapter (ROCm 7.2 runtime).
   HIP code is compiled ahead of time; `test-linux.sh` reads the host's GPU
   architectures from `/sys/class/kfd` and passes them as
   `SYCL_TARGETS=amd_gpu_<gfx>[,...]`.
@@ -86,7 +86,7 @@ WSL); the distro needs:
 
 | Backend | Ubuntu packages in the WSL distro |
 |---|---|
-| all | `build-essential git curl ca-certificates bzip2 tar` |
+| all | `build-essential git curl ca-certificates bzip2 tar zstd` |
 | `cuda` | CUDA toolkit in `/usr/local/cuda` (`cuda-toolkit-12-9` from NVIDIA's `wsl-ubuntu` repository, the version the images use) |
 | `hip` | ROCm 6.4.4 for WSL: `amdgpu-install` 6.4.4, then `sudo amdgpu-install -y --usecase=wsl,rocm --no-dkms` (installs AMD's WSL HSA runtime `hsa-runtime-rocr4wsl-amdgpu`); remove Ubuntu's own `libhsa-runtime64-1` if present, it shadows ROCm's |
 | `level_zero` | `libze1 libze-intel-gpu1 intel-opencl-icd` from `ppa:kobuk-team/intel-graphics`, as in the ubuntu image |
@@ -107,11 +107,32 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   `provision.sh` and `run-tests.sh` natively with each backend's ubuntu image
   settings.
 - `images/<system>-<backend>/Dockerfile` holds the system packages and base
-  image and sets `TEST_BACKEND` and `BUILD_KIND` (`native` or `sycl`). cuda
-  build args: `CUDA_VERSION` (default 12.9.2), `DPCPP_VERSION` (default v6.3.0).
-- `images/common/provision.sh` installs micromamba, for sycl images the DPC++
-  release, and the `discamb` environment (`environment.yml`) at image build time;
-  `test-wsl.sh` runs it into its cache (`INSTALL_PREFIX`, default `/usr/local`).
+  image and sets `TEST_BACKEND` and `BUILD_KIND` (`native` or `sycl`). The
+  rocky images use Rocky Linux 10. cuda build arg: `CUDA_VERSION` (default
+  12.9.2 on ubuntu, 13.4.3 on rocky, since NVIDIA's Rocky 10 images start at
+  CUDA 13.0). `rocky-level_zero` takes Intel's GPU stack from EPEL 10, as
+  Intel's repository has no RHEL 10 packages.
+- DPC++: every sycl image uses a self-built toolchain, a release asset of
+  chrontax/DiSCaMB named by `DPCPP_URL` in its `ENV` (currently tag
+  `toolchain-b76d4c4...`, the static-LLVM build for Ubuntu 24.04 with CUDA
+  13.5 and ROCm 10.2). Its cuda and hip adapters are separate libraries; the
+  Level Zero and OpenCL adapters are built into the SYCL runtime. To change
+  the toolchain, upload a new release asset (`*.tar.zst`, the toolchain under
+  one top-level directory) and update `DPCPP_URL` in the six sycl images. The archive is not checksummed:
+  docker reuses the cached download layer as long as `DPCPP_URL` is unchanged,
+  so give a new toolchain a new file name (or build with `--no-cache`), and
+  `test-wsl.sh` re-provisions only when `DPCPP_URL` changes.
+- `images/common/install-toolchain.sh <url> <dest>` downloads that archive and
+  unpacks it. The sycl images run it as its own layer, before
+  `provision.sh`, so environment changes do not download it again.
+- `images/common/provision.sh` installs micromamba, DPC++ for sycl images
+  unless one is already in `DPCPP_ROOT` (through `install-toolchain.sh`), and
+  the `discamb` environment (`environment.yml`) at image build time;
+  `test-wsl.sh` runs it into its cache (`INSTALL_PREFIX`, default
+  `/usr/local`). It checks that the toolchain has the `TEST_BACKEND` adapter:
+  `lib/libur_adapter_<backend>.so`, or for built-in adapters the line
+  "Statically loaded adapter: ur_adapter_<backend>" in `sycl-ls`'s
+  `SYCL_UR_TRACE=1` output.
 - `images/common/run-tests.sh` is the container entrypoint. It builds pyDiSCaMB
   once according to `BUILD_KIND`, checks that it imports and (sycl) that the
   SYCL runtime sees a backend device, then runs pytest over `tests/`.
@@ -158,20 +179,23 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
 - FP64 is required. Consumer GPUs run it at a fraction of FP32 speed (NVIDIA
   GeForce 1/64, Radeon RX 1/16 to 1/32), and Arc A-series only emulates it, so
   speed comparisons mean most on data-centre or workstation GPUs.
-- `hip` is pinned to ROCm 6.4.4 and the prebuilt DPC++ v6.3.0, the newest
-  release with a HIP adapter (it links `libamdhip64.so.6`); DPC++ is never
-  built from source. GPUs ROCm 6.4 does not support cannot be tested.
+- `hip` is pinned to ROCm 7.2.4, because the self-built toolchain's HIP
+  adapter links `libamdhip64.so.7`. GPUs ROCm 7.2 does not support cannot be
+  tested.
+- The self-built toolchain needs glibc 2.38 and GCC 13's libstdc++ at least
+  (Ubuntu 24.04, Rocky Linux 10).
 - Docker tests run on Linux machines only; WSL2 runs natively and only on
   Ubuntu, so it tests one system, the distro's, with the toolkit and runtime
   versions installed in it (the docker images pin them).
-- WSL2 needs Ubuntu 24.04, the system of the ubuntu images; `test-wsl.sh`
-  refuses others. The prebuilt DPC++ v7.2.0 breaks on newer releases (glibc
-  2.42+, Ubuntu 25.10 and 26.04): its `libumf.so.1` uses `modff` without
-  linking `libm`, and `sycl-ls` aborts with "Relink libumf.so.1 with libm.so.6
-  for IFUNC symbol modff".
-- `hip` on WSL2 uses AMD's legacy WSL runtime for ROCm 6.4.4, which AMD
-  supports on Radeon RX 7000/9000 and PRO W7000 series only. AMD's current WSL
-  route (librocdxg) needs ROCm 7.1+, which the prebuilt HIP adapter cannot use.
+- WSL2 needs Ubuntu 24.04, the system of the ubuntu images and the one the
+  toolchain is built for; `test-wsl.sh` refuses others.
+- `level_zero` with the self-built toolchain has not been run on an Arc GPU
+  yet: the images build and its Level Zero adapter loads, but no test machine
+  has an Intel GPU.
+- `hip` on WSL2 is not adapted to the self-built toolchain yet: `test-wsl.sh`
+  still requires AMD's legacy WSL runtime for ROCm 6.4.4, whose
+  `libamdhip64.so.6` the toolchain's HIP adapter cannot load. AMD's current
+  WSL route (librocdxg) needs ROCm 7.1+.
 - WSL2 cannot hide a GPU: with an Intel iGPU and an Arc GPU both present, Level
   Zero sees both.
 - WSL2 has no GPU memory source for `hip` and `level_zero` (see `tools.py`);

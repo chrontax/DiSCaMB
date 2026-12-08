@@ -1,6 +1,6 @@
 # Rocky Linux test image for the cpu backend: pyDiSCaMB built with the system
 # compiler, no SYCL toolchain. Build context: testing/images/
-FROM rockylinux/rockylinux:9
+FROM rockylinux/rockylinux:10
 
 ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
     TEST_SYSTEM=rocky \
