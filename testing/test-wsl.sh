@@ -122,7 +122,7 @@ detect_cpu() { return 0; }
 
 # image_env <Dockerfile>: the KEY=VALUE pairs of its ENV instruction, with
 # ${ARG} references replaced by the ARG defaults. These are the backend's
-# settings (TEST_BACKEND, BUILD_KIND, SYCL_TARGETS, DPCPP_VERSION, runtime
+# settings (TEST_BACKEND, BUILD_KIND, SYCL_TARGETS, DPCPP_URL, runtime
 # switches), so the docker and WSL runs cannot drift apart.
 image_env() {
     awk '
@@ -166,10 +166,8 @@ done
 grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null \
     || die "not running inside WSL2; on Linux use test-linux.sh"
 os_release() { sed -n "s/^$1=//p" /etc/os-release | tr -d '"'; }
-# Ubuntu 24.04 only, the system of the ubuntu docker images: the prebuilt DPC++
-# releases fail on newer glibc (from 2.42, Ubuntu 25.10 and 26.04, libumf.so.1,
-# which uses modff without linking libm, aborts sycl-ls with "Relink
-# libumf.so.1 with libm.so.6 for IFUNC symbol modff").
+# Ubuntu 24.04 only, the system of the ubuntu docker images and the one the
+# self-built DPC++ toolchain is built for.
 [ "$(os_release ID) $(os_release VERSION_ID)" = "ubuntu 24.04" ] \
     || die "only Ubuntu 24.04 is supported on WSL2 (this distro: $(os_release PRETTY_NAME)); install it with: wsl --install Ubuntu-24.04"
 
@@ -235,7 +233,8 @@ run_logged() {
 provision() {
     local tag=$1 prefix=$2 logfile=$3 stamp
     stamp=$({ cat "$COMMON_DIR/provision.sh" "$COMMON_DIR/environment.yml"
-        printf '%s\n' "$BUILD_KIND" "${DPCPP_VERSION:-}"; } | sha256sum | cut -d' ' -f1)
+        printf '%s\n' "$BUILD_KIND" "${DPCPP_URL:-}"; } \
+        | sha256sum | cut -d' ' -f1)
     if [ "$(cat "$prefix/.provisioned" 2>/dev/null)" = "$stamp" ]; then
         log "[$tag] provisioned in $prefix"
         return 0

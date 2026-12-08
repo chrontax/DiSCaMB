@@ -1,12 +1,12 @@
 # Ubuntu + CUDA test image. Build context: testing/images/
+# DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below.
 ARG CUDA_VERSION=12.9.2
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04
 
-ARG DPCPP_VERSION=v7.2.0
 ENV DEBIAN_FRONTEND=noninteractive \
     MAMBA_ROOT_PREFIX=/opt/micromamba \
     DPCPP_ROOT=/opt/dpcpp \
-    DPCPP_VERSION=${DPCPP_VERSION} \
+    DPCPP_URL=https://github.com/chrontax/DiSCaMB/releases/download/toolchain-b76d4c434346735e16e94fa28b7db7e9f0b42afd/b76d4c434346735e16e94fa28b7db7e9f0b42afd-CU13.5-RocM10.2-static-noble.tar.zst \
     TEST_SYSTEM=ubuntu \
     TEST_BACKEND=cuda \
     BUILD_KIND=sycl \
@@ -15,10 +15,14 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential git curl ca-certificates bzip2 tar \
+        build-essential git curl ca-certificates bzip2 tar zstd \
     && rm -rf /var/lib/apt/lists/*
 
-# Heavy, rarely changing layer: micromamba, DPC++ and the environment.
+# Own layer, so changes to the environment do not download DPC++ again.
+COPY common/install-toolchain.sh /opt/discamb-testing/
+RUN /opt/discamb-testing/install-toolchain.sh "$DPCPP_URL" "$DPCPP_ROOT"
+
+# Heavy, rarely changing layer: micromamba and the environment.
 COPY common/provision.sh common/environment.yml /opt/discamb-testing/
 RUN /opt/discamb-testing/provision.sh
 

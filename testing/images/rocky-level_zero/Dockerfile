@@ -4,12 +4,14 @@
 # have no FP64 hardware; the two compute-runtime settings below turn on its FP64
 # emulation (Xe2: Arc B-series, Lunar Lake, has native FP64). The persistent
 # SYCL cache keeps JIT results across processes, so the warm-up carries over.
-FROM rockylinux/rockylinux:9
+# Intel's GPU repository has no RHEL 10 section; EPEL 10 packages the stack.
+# DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below; its
+# Level Zero adapter is built into the SYCL runtime.
+FROM rockylinux/rockylinux:10
 
-ARG DPCPP_VERSION=v7.2.0
 ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
     DPCPP_ROOT=/opt/dpcpp \
-    DPCPP_VERSION=${DPCPP_VERSION} \
+    DPCPP_URL=https://github.com/chrontax/DiSCaMB/releases/download/toolchain-b76d4c434346735e16e94fa28b7db7e9f0b42afd/b76d4c434346735e16e94fa28b7db7e9f0b42afd-CU13.5-RocM10.2-static-noble.tar.zst \
     TEST_SYSTEM=rocky \
     TEST_BACKEND=level_zero \
     BUILD_KIND=sycl \
@@ -18,14 +20,17 @@ ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
     OverrideDefaultFP64Settings=1 \
     IGC_EnableDPEmulation=1
 
-RUN curl -fsSL -o /etc/yum.repos.d/intel-gpu.repo \
-        https://repositories.intel.com/gpu/rhel/9.6/unified/intel-gpu-9.6.repo \
+RUN dnf install -y epel-release \
     && dnf install -y --allowerasing \
-        gcc gcc-c++ make git curl ca-certificates bzip2 tar findutils \
-        level-zero intel-level-zero-gpu intel-opencl \
+        gcc gcc-c++ make git curl ca-certificates bzip2 tar zstd findutils \
+        oneapi-level-zero intel-level-zero intel-opencl \
     && dnf clean all
 
-# Heavy, rarely changing layer: micromamba, DPC++ and the environment.
+# Own layer, so changes to the environment do not download DPC++ again.
+COPY common/install-toolchain.sh /opt/discamb-testing/
+RUN /opt/discamb-testing/install-toolchain.sh "$DPCPP_URL" "$DPCPP_ROOT"
+
+# Heavy, rarely changing layer: micromamba and the environment.
 COPY common/provision.sh common/environment.yml /opt/discamb-testing/
 RUN /opt/discamb-testing/provision.sh
 
