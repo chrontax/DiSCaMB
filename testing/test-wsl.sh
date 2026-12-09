@@ -172,11 +172,11 @@ os_release() { sed -n "s/^$1=//p" /etc/os-release | tr -d '"'; }
     || die "only Ubuntu 24.04 is supported on WSL2 (this distro: $(os_release PRETTY_NAME)); install it with: wsl --install Ubuntu-24.04"
 
 missing=()
-for tool in curl tar bzip2 git gcc g++ make; do
+for tool in curl tar bzip2 zstd git gcc g++ make; do
     command -v "$tool" >/dev/null || missing+=("$tool")
 done
 [ ${#missing[@]} -eq 0 ] \
-    || die "missing ${missing[*]}; install: sudo apt install build-essential git curl ca-certificates bzip2 tar"
+    || die "missing ${missing[*]}; install: sudo apt install build-essential git curl ca-certificates bzip2 tar zstd"
 
 # nvidia-smi and the Windows drivers' libraries live here; WSL usually puts
 # it on PATH, but not in every shell.
