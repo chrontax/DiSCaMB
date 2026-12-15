@@ -166,10 +166,13 @@ done
 grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null \
     || die "not running inside WSL2; on Linux use test-linux.sh"
 os_release() { sed -n "s/^$1=//p" /etc/os-release | tr -d '"'; }
-# Ubuntu 24.04 only, the system of the ubuntu docker images and the one the
-# self-built DPC++ toolchain is built for.
-[ "$(os_release ID) $(os_release VERSION_ID)" = "ubuntu 24.04" ] \
-    || die "only Ubuntu 24.04 is supported on WSL2 (this distro: $(os_release PRETTY_NAME)); install it with: wsl --install Ubuntu-24.04"
+# Ubuntu 24.04 or newer: 24.04 is the system of the ubuntu docker images and
+# the one the self-built DPC++ toolchain is built for.
+MIN_UBUNTU=24.04
+ubuntu_version=$(os_release VERSION_ID)
+[ "$(os_release ID)" = ubuntu ] && [ -n "$ubuntu_version" ] \
+    && [ "$(printf '%s\n' "$MIN_UBUNTU" "$ubuntu_version" | sort -V | head -n1)" = "$MIN_UBUNTU" ] \
+    || die "only Ubuntu $MIN_UBUNTU or newer is supported on WSL2 (this distro: $(os_release PRETTY_NAME)); install it with: wsl --install Ubuntu-$MIN_UBUNTU"
 
 missing=()
 for tool in curl tar bzip2 zstd git gcc g++ make; do

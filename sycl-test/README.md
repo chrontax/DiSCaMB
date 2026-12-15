@@ -87,7 +87,7 @@ logs and `junit.xml` land in `sycl-test/results/<timestamp>/<system>-<backend>/`
 
 ## Running (WSL2)
 
-Inside an Ubuntu 24.04 WSL2 distro, `test-wsl.sh` runs the same
+Inside an Ubuntu 24.04 (or newer) WSL2 distro, `test-wsl.sh` runs the same
 build and tests natively, without docker, once per backend usable there. It
 reuses the docker setup: a backend's settings are the `ENV` of its
 `images/ubuntu-<backend>/Dockerfile`, `provision.sh` installs micromamba, DPC++
@@ -264,8 +264,9 @@ CPU-FP64 results and performance baselines to `sycl-test/cache/local/`;
 - Docker tests run on Linux machines only; WSL2 runs natively and only on
   Ubuntu, so it tests one system, the distro's, with the toolkit and runtime
   versions installed in it (the docker images pin them).
-- WSL2 needs Ubuntu 24.04, the system of the ubuntu images and the one the
-  toolchain is built for; `test-wsl.sh` refuses others.
+- WSL2 needs Ubuntu 24.04 or newer; 24.04 is the system of the ubuntu images
+  and the one the toolchain is built for, newer releases are accepted but
+  untested. `test-wsl.sh` refuses older ones.
 - `level_zero` with the self-built toolchain has not been run on an Arc GPU
   yet: the images build and its Level Zero adapter loads, but no test machine
   has an Intel GPU.
