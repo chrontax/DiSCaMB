@@ -12,6 +12,7 @@ from __future__ import annotations
 import itertools
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -348,8 +349,6 @@ def test_e7_job_larger_than_free_device_memory(calc, sycl_warmup, source_dir, ba
     gradients runs. Each run must either finish with the same F as without
     the squeeze, or stop with a Python exception: never a crash (signal,
     std::terminate) and never wrong numbers. The smallest margins must fail."""
-    import os
-
     if backend != "cuda":
         pytest.skip("the memory hog (HOG) allocates through libcuda: CUDA backend only")
 
@@ -359,9 +358,8 @@ def test_e7_job_larger_than_free_device_memory(calc, sycl_warmup, source_dir, ba
     ops = [{"op": "gradients", "name": "g", "dtarget": "dt"}]
     free_run = calc.run(variant, model, hkl, ops, {"dt": dt}, cache=False)
     outcomes = {}
-    env_exec = os.environ["DISCAMB_TEST_ENV_EXEC"]
     for left in E7_LEFT_MIB:
-        hog = subprocess.Popen([env_exec, "python", "-c", HOG, str(left)], stdin=subprocess.PIPE,
+        hog = subprocess.Popen([sys.executable, "-c", HOG, str(left)], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             line = hog.stdout.readline()

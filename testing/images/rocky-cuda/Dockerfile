@@ -28,6 +28,6 @@ RUN /opt/discamb-testing/provision.sh
 # The nsys report importer of the CUDA image needs libdw (set 6 profiling).
 RUN dnf install -y elfutils-libs && dnf clean all
 
-COPY common/env-exec common/run-tests.sh /opt/discamb-testing/
+COPY common/env-exec common/build-pydiscamb.sh common/run-tests.sh /opt/discamb-testing/
 WORKDIR /work
 ENTRYPOINT ["/opt/discamb-testing/run-tests.sh"]

@@ -1,12 +1,17 @@
-"""Shared fixtures for discamb container tests.
+"""Shared fixtures for the discamb tests.
 
-Each image builds pyDiSCaMB once: natively for the cpu backend, with SYCL for
-GPU backends. ``run_in_env`` runs Python in that build; a SYCL build also runs
-the CPU engines, which is how a test compares Engine4 with Engine3. Tests that
-need the SYCL build are marked ``@pytest.mark.sycl`` and skipped elsewhere.
-Tests marked ``veryslow`` run only with ``--run-veryslow``.
+The tests run against the pyDiSCaMB installed in the Python running pytest,
+built once: natively (backend ``cpu``) or with SYCL for a GPU backend; a SYCL
+build also runs the CPU engines, which is how a test compares Engine4 with
+Engine3. Nothing has to be configured: the build is read from the installed
+module, the backend from ``ONEAPI_DEVICE_SELECTOR`` (else the GPU tools found),
+the system from /etc/os-release. ``--results-dir`` and ``--cache-dir`` move the
+outputs. Tests that need the SYCL build are marked ``@pytest.mark.sycl`` and
+skipped elsewhere. Tests marked ``veryslow`` run only with ``--run-veryslow``.
 """
 
+import functools
+import importlib.util
 import json
 import os
 import subprocess
@@ -18,6 +23,9 @@ from typing import Optional, Sequence, Union
 
 import pytest
 
+import tools
+
+TESTING_DIR = Path(__file__).resolve().parent.parent
 
 
 @dataclass(frozen=True)
@@ -34,6 +42,34 @@ def pytest_addoption(parser):
         action="store_true",
         help="also run tests marked veryslow (large structures, full protocols)",
     )
+    parser.addoption(
+        "--results-dir",
+        type=Path,
+        default=TESTING_DIR / "results" / "local",
+        help="where tests write their measurements (default: testing/results/local)",
+    )
+    parser.addoption(
+        "--cache-dir",
+        type=Path,
+        default=TESTING_DIR / "cache" / "local",
+        help="CPU-FP64 results and performance baselines kept between runs "
+        "(default: testing/cache/local)",
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _installed_build() -> str:
+    """'sycl' when the installed pyDiSCaMB module links the SYCL runtime,
+    else 'native'. Reads the module file without importing it."""
+    spec = importlib.util.find_spec("pydiscamb")
+    modules = [p for d in (spec.submodule_search_locations if spec else ()) for p in Path(d).glob("_cpp_module*.so")]
+    if not modules:
+        raise pytest.UsageError(
+            f"pyDiSCaMB is not installed for {sys.executable}; "
+            "build it with testing/images/common/build-pydiscamb.sh"
+        )
+    ldd = subprocess.run(["ldd", str(modules[0])], capture_output=True, text=True).stdout
+    return "sycl" if "libsycl" in ldd else "native"
 
 
 def pytest_configure(config):
@@ -46,8 +82,8 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    build = os.environ.get("DISCAMB_TEST_BUILD")
-    skip_sycl = pytest.mark.skip(reason=f"needs the sycl build, this image has {build!r}")
+    build = _installed_build()
+    skip_sycl = pytest.mark.skip(reason=f"needs the sycl build, the installed one is {build!r}")
     skip_slow = pytest.mark.skip(reason="veryslow; run with --run-veryslow")
     run_slow = config.getoption("--run-veryslow")
     for item in items:
@@ -90,41 +126,40 @@ def _label_test_output(request, monkeypatch):
     monkeypatch.setattr(sys, "stderr", _LabeledStream(sys.stderr, label))
 
 
-def _setting(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        pytest.fail(f"{name} is not set; run the tests through testing/test-linux.sh")
-    return value
-
-
-@pytest.fixture(scope="session")
-def backend() -> str:
-    return _setting("DISCAMB_TEST_BACKEND")
-
-
 @pytest.fixture(scope="session")
 def build() -> str:
-    return _setting("DISCAMB_TEST_BUILD")
+    return _installed_build()
+
+
+@pytest.fixture(scope="session")
+def backend(build) -> str:
+    return "cpu" if build == "native" else tools.detect_backend()
 
 
 @pytest.fixture(scope="session")
 def system() -> str:
-    return _setting("DISCAMB_TEST_SYSTEM")
+    """ID from /etc/os-release (ubuntu, rocky, ...)."""
+    for line in Path("/etc/os-release").read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key == "ID":
+            return value.strip('"')
+    return "unknown"
 
 
 @pytest.fixture(scope="session")
-def results_dir() -> Path:
-    return Path(_setting("DISCAMB_TEST_RESULTS"))
+def results_dir(pytestconfig) -> Path:
+    return pytestconfig.getoption("--results-dir").resolve()
 
 
 @pytest.fixture(scope="session")
 def source_dir() -> Path:
-    return Path(_setting("DISCAMB_TEST_SOURCE"))
+    """The pyDiSCaMB tree these tests belong to (testing/ is in lib/discamb)."""
+    return TESTING_DIR.parents[2]
 
 
 @pytest.fixture(scope="session")
-def cache_dir() -> Path:
-    path = Path(_setting("DISCAMB_TEST_CACHE"))
+def cache_dir(pytestconfig) -> Path:
+    path = pytestconfig.getoption("--cache-dir").resolve()
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -136,7 +171,6 @@ def run_in_env(tmp_path_factory):
 
     ``script`` is a path to a Python file or a string of Python code.
     """
-    env_exec = _setting("DISCAMB_TEST_ENV_EXEC")
     # discamb writes scratch files (asignment_struct.xyz) to the working directory
     default_cwd = tmp_path_factory.mktemp("cwd")
 
@@ -152,7 +186,7 @@ def run_in_env(tmp_path_factory):
         env = dict(os.environ, **(extra_env or {}))
         start = time.perf_counter()
         proc = subprocess.run(
-            [env_exec, "python", *target, *args],
+            [sys.executable, *target, *args],
             capture_output=True,
             text=True,
             timeout=timeout,

@@ -7,7 +7,7 @@ level_zero -> DRM fdinfo of the i915/xe clients in this container. ``start()`` t
 the baseline and fails there if the tool does not work; ``stop()`` returns a
 ``MemoryProfile`` holding the peak and the mean of the samples, in MiB.
 
-Under WSL2 (``DISCAMB_TEST_PLATFORM=wsl``, set by test-wsl.sh) only cuda has a
+Under WSL2 (``detect_platform()``, from /proc/version) only cuda has a
 source: amdgpu sysfs and DRM fdinfo belong to Linux kernel drivers, which WSL2
 GPUs do not use. There ``GpuMemoryProfiler`` raises
 ``MemoryProfilingUnavailable`` for the other backends.
@@ -286,10 +286,18 @@ SAMPLERS: Tuple[Type[_MemorySampler], ...] = (
 )
 
 
+def detect_platform() -> str:
+    """'wsl' inside WSL2 (its kernel names Microsoft), else 'linux'."""
+    with open("/proc/version") as f:
+        return "wsl" if "microsoft" in f.read().lower() else "linux"
+
+
 def detect_backend() -> str:
-    backend = os.environ.get("DISCAMB_TEST_BACKEND")
-    if backend:
-        return backend
+    """The backend ONEAPI_DEVICE_SELECTOR names (as env-exec sets it), else
+    the first whose GPU memory tool is present."""
+    selector = os.environ.get("ONEAPI_DEVICE_SELECTOR", "")
+    if selector:
+        return selector.split(":", 1)[0]
     for sampler in SAMPLERS:
         if sampler.available():
             return sampler.backend
@@ -302,7 +310,7 @@ def detect_backend() -> str:
 def _sampler_type(backend: str) -> Type[_MemorySampler]:
     for sampler in SAMPLERS:
         if sampler.backend == backend:
-            platform = os.environ.get("DISCAMB_TEST_PLATFORM", "linux")
+            platform = detect_platform()
             if platform not in sampler.platforms:
                 raise MemoryProfilingUnavailable(
                     f"{sampler.tool} (the {backend} GPU memory source) does not "

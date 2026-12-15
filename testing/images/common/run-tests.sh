@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Container entrypoint: prepares the pyDiSCaMB source, builds it into the
-# discamb environment (BUILD_KIND=native: system compiler; sycl: DPC++ for
-# $SYCL_TARGETS), checks that it imports and, for sycl, that the SYCL runtime
-# sees a $TEST_BACKEND device, then runs pytest over lib/discamb/testing/tests.
+# discamb environment with build-pydiscamb.sh (BUILD_KIND=native: system
+# compiler; sycl: DPC++ for $SYCL_TARGETS), checks that it imports and, for
+# sycl, that the SYCL runtime sees a $TEST_BACKEND device, then runs pytest over
+# lib/discamb/testing/tests the way it is run by hand, inside env-exec.
 #
 # test-wsl.sh runs it natively, outside a container, with the paths below set.
 #
@@ -30,8 +31,8 @@ DISCAMB_REF=${DISCAMB_REF:-main}
 PYTEST_ARGS=${PYTEST_ARGS:-}
 DEBUG=${DEBUG:-0}
 
-ENV_EXEC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/env-exec"
-ENV_PREFIX="$MAMBA_ROOT_PREFIX/envs/discamb"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_EXEC="$HERE/env-exec"
 SOURCE_DIR=${SOURCE_DIR:-/src}
 SRC=${WORK_DIR:-/work}/src
 BUILD=${WORK_DIR:-/work}/build
@@ -98,43 +99,14 @@ prepare_source() {
         || die "lib/discamb has no SYCL build option; is it the chrontax/DiSCaMB fork?"
 }
 
-# pip_build <label> <logfile> <env...> -- <pip install args...>
-pip_build() {
-    local label=$1 logfile=$2
-    shift 2
-    local -a extra_env=()
-    while [ "$1" != -- ]; do extra_env+=("$1"); shift; done
-    shift
-    log "building pyDiSCaMB ($label) (log: $(basename "$logfile"))"
-    local start=$SECONDS
-    if ! env "${extra_env[@]}" "$ENV_EXEC" python -m pip install "$@" >"$logfile" 2>&1; then
-        tail -n 60 "$logfile" >&2
-        die "pyDiSCaMB ($label) build failed"
-    fi
-    log "pyDiSCaMB ($label) built in $((SECONDS - start))s"
-}
-
 build_discamb() {
-    local -a args=(-v "$SRC"
-        -C "cmake.define.DISCAMB_BUILD_TESTS=OFF"
-        -C "build-dir=$BUILD")
-    local -a extra_env=()
-
-    if [ "$BUILD_KIND" = sycl ]; then
-        args+=(
-            -C "cmake.define.CMAKE_CXX_COMPILER=$DPCPP_ROOT/bin/clang++"
-            -C "cmake.define.SYCL=ON"
-            -C "cmake.define.TAAM_WITH_GPU_IMP_26=ON"
-            -C "cmake.define.SYCL_INCLUDE_DIR=$DPCPP_ROOT/include"
-            -C "cmake.define.SYCL_LIBRARY_DIR=$DPCPP_ROOT/lib"
-            -C "cmake.define.SYCL_TARGETS=$SYCL_TARGETS"
-            -C "cmake.define.CMAKE_CXX_FLAGS=-I$ENV_PREFIX/include"
-        )
-        # clang links libomp from the env; it is not on the system linker path.
-        extra_env=(LIBRARY_PATH="$ENV_PREFIX/lib")
+    local logfile="$RESULTS/build.log" start=$SECONDS
+    log "building pyDiSCaMB ($BUILD_KIND) (log: $(basename "$logfile"))"
+    if ! "$ENV_EXEC" "$HERE/build-pydiscamb.sh" "$SRC" "$BUILD" >"$logfile" 2>&1; then
+        tail -n 60 "$logfile" >&2
+        die "pyDiSCaMB ($BUILD_KIND) build failed"
     fi
-
-    pip_build "$BUILD_KIND" "$RESULTS/build.log" "${extra_env[@]}" -- "${args[@]}"
+    log "pyDiSCaMB ($BUILD_KIND) built in $((SECONDS - start))s"
 }
 
 check_build() {
@@ -154,21 +126,13 @@ run_tests() {
     local tests_dir="$SRC/lib/discamb/testing/tests"
     [ -d "$tests_dir" ] || die "test directory $tests_dir does not exist"
 
-    export DISCAMB_TEST_ENV_EXEC="$ENV_EXEC"
-    export DISCAMB_TEST_SYSTEM="$TEST_SYSTEM"
-    export DISCAMB_TEST_BACKEND="$TEST_BACKEND"
-    export DISCAMB_TEST_BUILD="$BUILD_KIND"
-    export DISCAMB_TEST_RESULTS="$RESULTS"
-    export DISCAMB_TEST_SOURCE="$SRC"
-    mkdir -p "$CACHE"
-    export DISCAMB_TEST_CACHE="$CACHE"
-
     local -a extra=()
     read -r -a extra <<<"$PYTEST_ARGS"
 
     log "running pytest in $tests_dir"
     local rc=0
     (cd "$tests_dir" && "$ENV_EXEC" python -m pytest -v -s -p no:cacheprovider -rA \
+        --results-dir "$RESULTS" --cache-dir "$CACHE" \
         --junitxml="$RESULTS/junit.xml" "${extra[@]}" .) || rc=$?
     # pytest exit code 5 means no tests were collected.
     if [ "$rc" -eq 5 ]; then

@@ -27,6 +27,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -180,9 +181,9 @@ def _gpu(backend: str) -> str:
         gpu = _rocminfo_gpu(_cmd(shutil.which("rocminfo") or "/opt/rocm/bin/rocminfo"))
     elif backend == "level_zero":
         gpu = _xpu_smi_gpu(_cmd("xpu-smi", "discovery", "-d", "0"))
-    dpcpp, env_exec = os.environ.get("DPCPP_ROOT"), os.environ.get("DISCAMB_TEST_ENV_EXEC")
-    if not gpu and dpcpp and env_exec:
-        gpu = _sycl_ls_gpu(_cmd(env_exec, f"{dpcpp}/bin/sycl-ls"), backend)
+    dpcpp = os.environ.get("DPCPP_ROOT")
+    if not gpu and dpcpp:
+        gpu = _sycl_ls_gpu(_cmd(f"{dpcpp}/bin/sycl-ls"), backend)
     return gpu
 
 
@@ -550,20 +551,20 @@ print("TIMES " + json.dumps(times), flush=True)
 PS6_CALLS = 5
 
 
-def _nsys_profile(run_dir, env_exec, variant, what, source_dir, tests_dir):
+def _nsys_profile(run_dir, variant, what, source_dir, tests_dir):
     report = run_dir / f"{variant.name}-{what}"
     job = {"pdb": str(Path(source_dir) / "scripts/examples/3NIR/3NIR.pdb"), "d_min": models.M1_D_MIN,
            "kwargs": {k: v for k, v in variant.kwargs().items()}, "what": what, "calls": PS6_CALLS}
     proc = subprocess.run(
-        [env_exec, NSYS, "profile", "--trace=cuda", "--cuda-memory-usage=true", "--force-overwrite=true",
-         "-o", str(report), "python", "-c", NSYS_SCRIPT.format(tests=str(tests_dir)), json.dumps(job)],
+        [NSYS, "profile", "--trace=cuda", "--cuda-memory-usage=true", "--force-overwrite=true",
+         "-o", str(report), sys.executable, "-c", NSYS_SCRIPT.format(tests=str(tests_dir)), json.dumps(job)],
         capture_output=True, text=True, cwd=run_dir,
     )
     times = next((json.loads(l[6:]) for l in proc.stdout.splitlines() if l.startswith("TIMES ")), None)
     rep = report.with_suffix(".nsys-rep")
     assert times and rep.exists(), f"nsys run failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
     db = report.with_suffix(".sqlite")
-    subprocess.run([env_exec, NSYS, "export", "--type=sqlite", "--force-overwrite=true", "-o", str(db), str(rep)],
+    subprocess.run([NSYS, "export", "--type=sqlite", "--force-overwrite=true", "-o", str(db), str(rep)],
                    capture_output=True, text=True, check=True)
     con = sqlite3.connect(db)
     tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
@@ -608,11 +609,10 @@ def test_ps6_mem_min_phase_breakdown_and_buffer_sum(tmp_path, source_dir, sycl_w
     copy times include the first call's share (1/6)."""
     if NSYS is None:
         pytest.skip("nsys is not installed in this image")
-    env_exec = os.environ["DISCAMB_TEST_ENV_EXEC"]
     out = {}
     for v in GPU_VARIANTS:
         for what in ("f_calc", "gradients"):
-            out.setdefault(v.name, {})[what] = _nsys_profile(tmp_path, env_exec, v, what, source_dir,
+            out.setdefault(v.name, {})[what] = _nsys_profile(tmp_path, v, what, source_dir,
                                                             Path(__file__).parent)
     report({"structure": "T3", "calls": PS6_CALLS + 1, "breakdown": out})
     for name, whats in out.items():
@@ -649,13 +649,12 @@ def test_ps7_compute_or_memory_bound(tmp_path, source_dir, backend, sycl_warmup,
     in the PS3 tests."""
     if backend != "cuda" or NCU is None:
         pytest.skip("Nsight Compute needs the CUDA backend and ncu")
-    env_exec = os.environ["DISCAMB_TEST_ENV_EXEC"]
     out = {}
     for v in GPU_VARIANTS:
         script = NCU_SCRIPT.format(tests=str(Path(__file__).parent), kwargs=v.kwargs(), d_min=models.M1_D_MIN,
                                    pdb=str(Path(source_dir) / "scripts/examples/3NIR/3NIR.pdb"))
         proc = subprocess.run([NCU, "--csv", "--metrics", ",".join(NCU_METRICS.values()), "-c", "1",
-                               env_exec, "python", "-c", script], capture_output=True, text=True, cwd=tmp_path)
+                               sys.executable, "-c", script], capture_output=True, text=True, cwd=tmp_path)
         if "ERR_NVGPUCTRPERM" in proc.stdout + proc.stderr:
             pytest.skip("no access to the GPU performance counters (ERR_NVGPUCTRPERM); see the docstring")
         values = {}
@@ -754,7 +753,6 @@ def test_ms2_largest_job_that_fits(calc, sycl_warmup, backend, report):
     if unavailable:
         pytest.skip(f"MS2 needs GPU memory, not measured: {unavailable}")
 
-    env_exec = os.environ["DISCAMB_TEST_ENV_EXEC"]
     xrs = structures.dispersed_tyrosines(PS3_FIXED_ATOMS, seed=models.SEED)
     model = Model.of(f"PS3-tyr-{PS3_FIXED_ATOMS}", xrs)
     ops = [{"op": "f_calc", "name": "f"}]
@@ -764,7 +762,7 @@ def test_ms2_largest_job_that_fits(calc, sycl_warmup, backend, report):
     predicted = int(MS2_MARGIN_MIB / fit["mib_per_unit"])
 
     def attempt(n):
-        hog = subprocess.Popen([env_exec, "python", "-c", HOG, str(left)], stdin=subprocess.PIPE,
+        hog = subprocess.Popen([sys.executable, "-c", HOG, str(left)], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             line = hog.stdout.readline()

@@ -31,6 +31,6 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libdw1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY common/env-exec common/run-tests.sh /opt/discamb-testing/
+COPY common/env-exec common/build-pydiscamb.sh common/run-tests.sh /opt/discamb-testing/
 WORKDIR /work
 ENTRYPOINT ["/opt/discamb-testing/run-tests.sh"]

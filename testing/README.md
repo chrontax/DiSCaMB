@@ -37,7 +37,9 @@ plan that has tests:
 | 6 | 7, performance | `tests/test_set6_performance.py` (PERF, PS1-PS9, MS1-MS2) |
 
 Only dedicated GPUs are supported, see [Limitations](#limitations). Inside WSL2
-the tests run without docker, see [Running (WSL2)](#running-wsl2).
+the tests run without docker, see [Running (WSL2)](#running-wsl2). Both only
+automate plain pytest, which can also be run by hand, see
+[Running manually](#running-manually).
 
 ## Running (Linux)
 
@@ -122,6 +124,43 @@ dedicated by name (`Radeon ... RX/PRO`, `Arc(TM) A/B...`); `hip` takes its
 `/usr/lib/wsl/lib`). Keep the tree, the results and the cache in the WSL
 filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
 
+## Running manually
+
+The tests are plain pytest over the pyDiSCaMB installed in the Python that
+runs them; nothing has to be exported. From the pyDiSCaMB tree:
+
+```bash
+micromamba create -n discamb -f lib/discamb/testing/images/common/environment.yml
+micromamba activate discamb
+
+# cpu (native) build
+BUILD_KIND=native lib/discamb/testing/images/common/build-pydiscamb.sh .
+
+# or a sycl build, e.g. for an NVIDIA GPU
+export DPCPP_ROOT=/path/to/dpcpp
+BUILD_KIND=sycl SYCL_TARGETS=nvptx64-nvidia-cuda \
+    lib/discamb/testing/images/common/build-pydiscamb.sh .
+export LD_LIBRARY_PATH="$DPCPP_ROOT/lib:$CONDA_PREFIX/lib" ONEAPI_DEVICE_SELECTOR='cuda:*'
+
+cd lib/discamb/testing/tests
+pytest -s test_set1_preparation.py        # or any pytest selection
+```
+
+`build-pydiscamb.sh <pyDiSCaMB dir> [build dir]` builds into the active
+environment, reusing `<pyDiSCaMB dir>/build`. The DPC++ toolchain is the
+release asset named by `DPCPP_URL` in the sycl images' Dockerfiles;
+`images/common/install-toolchain.sh <url> <dest>` unpacks it. For `hip` use
+`SYCL_TARGETS=amd_gpu_<gfx>` and `ONEAPI_DEVICE_SELECTOR='hip:*'`; for
+`level_zero`, `spir64` and `'level_zero:*'`.
+
+The tests find their settings themselves: the build (`sycl` or `native`) from
+whether the installed module links the SYCL runtime, the backend from
+`ONEAPI_DEVICE_SELECTOR` (else the first of `nvidia-smi`, amdgpu sysfs, Intel
+fdinfo found; `cpu` for a native build), the system from `/etc/os-release`,
+WSL2 from `/proc/version`. Measurements go to `testing/results/local/` and
+CPU-FP64 results and performance baselines to `testing/cache/local/`;
+`--results-dir` and `--cache-dir` move them.
+
 ## Layout
 
 - `test-linux.sh` detects the usable backends and runs one container per
@@ -156,14 +195,20 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   `lib/libur_adapter_<backend>.so`, or for built-in adapters the line
   "Statically loaded adapter: ur_adapter_<backend>" in `sycl-ls`'s
   `SYCL_UR_TRACE=1` output.
+- `images/common/build-pydiscamb.sh <pyDiSCaMB dir> [build dir]` builds
+  pyDiSCaMB with pip into the environment running it, according to
+  `BUILD_KIND` (and for sycl `DPCPP_ROOT`, `SYCL_TARGETS`).
 - `images/common/run-tests.sh` is the container entrypoint. It builds pyDiSCaMB
-  once according to `BUILD_KIND`, checks that it imports and (sycl) that the
-  SYCL runtime sees a backend device, then runs pytest over `tests/`.
+  once with `build-pydiscamb.sh`, checks that it imports and (sycl) that the
+  SYCL runtime sees a backend device, then runs pytest over `tests/` with
+  `--results-dir` and `--cache-dir`, inside `env-exec`.
   `test-wsl.sh` runs it natively with `WORK_DIR`, `RESULTS_DIR` and
   `SOURCE_DIR` set (defaults: the container's `/work`, `/results`, `/src`).
-- `images/common/env-exec cmd...` runs a command in the `discamb` environment.
+- `images/common/env-exec cmd...` runs a command in the `discamb` environment
+  with the library path and, for sycl, `ONEAPI_DEVICE_SELECTOR` set.
 - `tests/conftest.py` provides fixtures for tests: `run_in_env(script)`
-  runs Python in the build (timed);
+  runs Python (`sys.executable`, so the installed build) in a child process
+  (timed);
   `calc` runs structure-factor jobs (`tests/sf.py`), `report(dict)` saves a
   test's measurements; also `backend`, `build`, `system`, `results_dir`,
   `source_dir`, `cache_dir`, and the `sycl` and `veryslow` markers.
@@ -180,7 +225,7 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   amdgpu sysfs `mem_info_vram_used` of the GPUs passed to the container;
   `level_zero` -> the `drm-total-*` fdinfo of every i915/xe client in the
   container, since Intel exposes no device-wide figure for Arc GPUs). Under
-  WSL2 (`DISCAMB_TEST_PLATFORM=wsl`) only `cuda` has a source; for the others
+  WSL2 (detected from `/proc/version`) only `cuda` has a source; for the others
   the profiler raises `MemoryProfilingUnavailable` and memory assertions are
   skipped with that reason:
 
@@ -194,7 +239,7 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   assert profile.peak_above_baseline_mib < 2048  # also .peak_mib, .mean_mib
   ```
 
-  The backend comes from `DISCAMB_TEST_BACKEND`, falling back to whichever
+  The backend comes from `ONEAPI_DEVICE_SELECTOR`, falling back to whichever
   vendor tool is on `PATH`. Sampling covers the whole device, so it also
   measures work done by a child process started through `run_in_env`.
   `start()` takes a one-shot reading as `baseline_mib` and raises there if the
