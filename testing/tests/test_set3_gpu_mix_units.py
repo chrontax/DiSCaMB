@@ -463,14 +463,14 @@ def _syntax_check(build_dir: Path, source: Path) -> str:
     return proc.stderr
 
 
-def test_u6_no_double_promotion(build_dirs, source_dir, tmp_path, report):
+def test_u6_no_double_promotion(build_dir, source_dir, tmp_path, report):
     """-Wdouble-promotion over Engine4 (host and device pass, every template
     instantiation), checked to fire on a control file first."""
     control = tmp_path / "control.cpp"
     control.write_text(PROMOTION_CONTROL)
-    control_warnings = _syntax_check(build_dirs["test"], control).count("[-Wdouble-promotion]")
+    control_warnings = _syntax_check(build_dir, control).count("[-Wdouble-promotion]")
     engine = Path(source_dir) / ENGINE4
-    stderr = _syntax_check(build_dirs["test"], engine)
+    stderr = _syntax_check(build_dir, engine)
     text = engine.read_text().splitlines()
     first = next(i for i, l in enumerate(text, 1) if "GPU-MIX (R = float)" in l)
     last = next(i for i, l in enumerate(text, 1) if i > first and "}  // namespace engine4_sycl" in l)

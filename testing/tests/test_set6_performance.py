@@ -42,7 +42,7 @@ REPEATS = int(os.environ.get("DISCAMB_PERF_REPEATS", "5"))
 REGRESSION = 1.10
 SELECTIONS = {"site": (True, False, False), "adp": (False, True, False), "occ": (False, False, True)}
 GPU_VARIANTS = (GPU_FP64, GPU_MIX, INTERMEDIATE)
-ALL_CORES = Variant(f"CPU-FP64-{os.cpu_count() or 1}t", "ref", "CPU", os.cpu_count() or 1)
+ALL_CORES = Variant(f"CPU-FP64-{os.cpu_count() or 1}t", "CPU", os.cpu_count() or 1)
 PDB_URL = "https://files.rcsb.org/download/{}.pdb"
 NSYS = shutil.which("nsys")
 NCU = shutil.which("ncu") or ("/usr/local/cuda/bin/ncu" if Path("/usr/local/cuda/bin/ncu").exists() else None)
@@ -186,7 +186,7 @@ def _gpu(backend: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def metadata(source_dir, build_dirs, build, system, backend):
+def metadata(source_dir, build_dir, build, system, backend):
     cpu = next(
         (line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
          if line.startswith("model name")),
@@ -198,10 +198,10 @@ def metadata(source_dir, build_dirs, build, system, backend):
         "build": build,
         "discamb": _commit(Path(source_dir) / "lib/discamb"),
         "pydiscamb": _commit(Path(source_dir)),
-        "compiler": {name: _compiler(path) for name, path in build_dirs.items()},
+        "compiler": _compiler(build_dir),
         "sycl": f"DPC++ {os.environ['DPCPP_VERSION']}" if os.environ.get("DPCPP_VERSION") else None,
         "gpu": gpu or None,
-        "cpu": {"model": cpu, "logical_cores": os.cpu_count(), "engine": "Engine3 (CPU)", "openmp": "reference build"},
+        "cpu": {"model": cpu, "logical_cores": os.cpu_count(), "engine": "Engine3 (CPU)", "openmp": True},
         "clocks_locked": False,
     }
 
@@ -236,7 +236,7 @@ def _timed(calc, model, hkl, variant, ops, check=True):
     """One worker process timing ``ops``, with GPU memory sampled for GPU builds
     where the platform has a GPU memory source."""
     dtarget = random_dtarget(len(hkl), models.SEED)
-    profiler = GpuMemoryProfiler() if variant.build == "test" and not _gpu_memory_unavailable() else None
+    profiler = GpuMemoryProfiler() if variant.on_gpu and not _gpu_memory_unavailable() else None
     if profiler:
         profiler.start()
     try:
@@ -252,7 +252,7 @@ def _run(name, table, variant, calc, source_dir, cache_dir, metadata, report):
     ops = result.info["ops"]
     timings = {op: _stats(info["times_s"]) for op, info in ops.items()}
     medians = {op: t["median_s"] for op, t in timings.items() if op != "first_f_calc"}
-    device = (metadata["gpu"] or "").split(",")[0] if variant.build == "test" else metadata["cpu"]["model"]
+    device = (metadata["gpu"] or "").split(",")[0] if variant.on_gpu else metadata["cpu"]["model"]
     case = name if table == "xray" else f"{name}-{table}"
     key = f"{metadata['system']}|{device}|{case}|{variant.name}"
     baseline, regressions = _baseline_check(cache_dir, key, medians)
@@ -277,7 +277,7 @@ def _run(name, table, variant, calc, source_dir, cache_dir, metadata, report):
             "peak": gpu.peak_mib, "mean": gpu.mean_mib, "baseline": gpu.baseline_mib,
             "peak_above_baseline": gpu.peak_above_baseline_mib, "samples": gpu.samples,
         }
-    elif variant.build == "test":
+    elif variant.on_gpu:
         out["gpu_memory_unavailable"] = _gpu_memory_unavailable()
     _TIMINGS[(name, table, variant.name)] = out
     report(out)
@@ -291,8 +291,8 @@ def _params(structure, table, slow):
     marks = [pytest.mark.veryslow] if slow else []
     out = []
     for v in _variants():
-        m = marks + ([pytest.mark.sycl] if v.build == "test" else [])
-        if structure in ("T5", "T6") and v.build == "ref":
+        m = marks + ([pytest.mark.sycl] if v.on_gpu else [])
+        if structure in ("T5", "T6") and not v.on_gpu:
             m = m + [pytest.mark.veryslow]
         out.append(pytest.param(structure, table, v, marks=m, id=f"{structure}-{table}-{v.name}"))
     return out
@@ -309,18 +309,18 @@ PERF_CASES = (
 def test_perf_minimum_and_ps2_reference_set(structure, table, variant, calc, source_dir, cache_dir, metadata,
                                             report, request):
     """PERF-min (T3, T5, T6, X-ray) and PS2 (the same plus 1AHO, X-ray and ED)."""
-    if variant.build == "test":
+    if variant.on_gpu:
         request.getfixturevalue("sycl_warmup")
     _run(structure, table, variant, calc, source_dir, cache_dir, metadata, report)
 
 
-@pytest.mark.parametrize("variant", [pytest.param(v, marks=[pytest.mark.sycl] if v.build == "test" else [], id=v.name)
+@pytest.mark.parametrize("variant", [pytest.param(v, marks=[pytest.mark.sycl] if v.on_gpu else [], id=v.name)
                                      for v in (*GPU_VARIANTS, CPU_FP64)])
 @pytest.mark.parametrize("case", ("T0-2A", "T0-1refl"))
 def test_ps1_overhead(case, variant, calc, source_dir, cache_dir, metadata, report, request):
     """PS1: the lower bound set by start-up and transfers, on tyrosine (T0) at
     2 A (about 300 reflections) and on a single reflection."""
-    if variant.build == "test":
+    if variant.on_gpu:
         request.getfixturevalue("sycl_warmup")
     _run(case, "xray", variant, calc, source_dir, cache_dir, metadata, report)
 
@@ -677,7 +677,7 @@ def test_ps8_ratios(calc, source_dir, cache_dir, metadata, structure, report, re
     request.getfixturevalue("sycl_warmup")
     rows = {}
     for v in (*GPU_VARIANTS, CPU_FP64, ALL_CORES):
-        if structure == "T5" and v.build == "ref":
+        if structure == "T5" and not v.on_gpu:
             continue
         key = (structure, "xray", v.name)
         if key not in _TIMINGS:

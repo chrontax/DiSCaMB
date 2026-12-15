@@ -1,6 +1,6 @@
 """Set 1 = step 1 of the test plan (preparation gates, P1-P4).
 
-P1  both builds exist as intended and none uses fast-math
+P1  the one build is linked as intended and does not use fast-math
 P2  cctbx-DiSCaMB conventions on CPU-FP64: absences, centric phases, h vectors
 P3  CPU-FP64 with 1 and N threads gives the same result
 P4  Engine4 electron scattering: GPU-FP64 matches CPU-FP64 on T0 (ED)
@@ -51,46 +51,38 @@ UNSAFE_CC1 = (
 )
 
 
-def _module_ldd(run_in_env, build):
+def test_p1_build_is_linked_as_intended(run_in_env, build, report):
     run = run_in_env(
         "import subprocess, pydiscamb._cpp_module as m;"
         "print(m.__file__);"
-        "print(subprocess.run(['ldd', m.__file__], capture_output=True, text=True).stdout)",
-        build=build,
+        "print(subprocess.run(['ldd', m.__file__], capture_output=True, text=True).stdout)"
     )
     path, _, ldd = run.stdout.partition("\n")
-    return path, ldd
+    report({"module": path, "ldd": ldd})
 
-
-def test_p1_builds_are_separate_and_linked_as_intended(run_in_env, build, report):
-    ref_path, ref_ldd = _module_ldd(run_in_env, "ref")
-    test_path, test_ldd = _module_ldd(run_in_env, "test")
-    report({"ref_module": ref_path, "test_module": test_path, "ref_ldd": ref_ldd, "test_ldd": test_ldd})
-
-    assert "libsycl" not in ref_ldd, "the CPU-FP64 reference build links SYCL"
-    assert "libgomp" in ref_ldd or "libomp" in ref_ldd, "the reference build has no OpenMP"
+    assert "libgomp" in ldd or "libomp" in ldd, "the build has no OpenMP for CPU-FP64"
     if build == "sycl":
-        assert ref_path != test_path
-        assert "libsycl" in test_ldd, "the test build does not link SYCL"
+        assert "libsycl" in ldd, "the sycl build does not link SYCL"
+    else:
+        assert "libsycl" not in ldd, "the native build links SYCL"
 
 
 def _compile_commands(build_dir):
     return json.loads((build_dir / "compile_commands.json").read_text())
 
 
-def test_p1_no_fast_math(build_dirs, build, report):
-    found = {}
-    for name, build_dir in build_dirs.items():
-        for entry in _compile_commands(build_dir):
-            args = entry.get("arguments") or shlex.split(entry["command"])
-            bad = [a for a in args if a in UNSAFE_FLAGS or a.startswith("-fp-model=fast")]
-            if bad:
-                found.setdefault(name, []).append({"file": entry["file"], "flags": bad})
+def test_p1_no_fast_math(build_dir, build, report):
+    found = []
+    for entry in _compile_commands(build_dir):
+        args = entry.get("arguments") or shlex.split(entry["command"])
+        bad = [a for a in args if a in UNSAFE_FLAGS or a.startswith("-fp-model=fast")]
+        if bad:
+            found.append({"file": entry["file"], "flags": bad})
 
     expanded = None
     if build == "sycl":
         entry = next(
-            e for e in _compile_commands(build_dirs["test"]) if e["file"].endswith("HansenCoppens_SF_Engine4.cpp")
+            e for e in _compile_commands(build_dir) if e["file"].endswith("HansenCoppens_SF_Engine4.cpp")
         )
         args = entry.get("arguments") or shlex.split(entry["command"])
         driver = subprocess.run(
@@ -225,7 +217,7 @@ def test_p3_threads_give_the_same_result(calc, report):
         one = calc.run(CPU_FP64, model, hkl, ops, {"dt": dtarget})
         entry = {"reflections": len(hkl)}
         for n in (4, 16):
-            variant = CPU_FP64.__class__(f"CPU-FP64x{n}", "ref", "CPU", n)
+            variant = CPU_FP64.__class__(f"CPU-FP64x{n}", "CPU", n)
             run = calc.run(variant, model, hkl, ops, {"dt": dtarget}, check=False, cache=False)
             if not run.arrays:
                 entry[f"n{n}"] = {"error": run.info["stderr"][-400:]}
@@ -237,7 +229,7 @@ def test_p3_threads_give_the_same_result(calc, report):
             if e.max() > THREADS_TOL or rg > THREADS_TOL:
                 failures.append(f"{model.name} n_cores={n}: max e(h) {e.max():.2e}, r_g {rg:.2e}")
         # fewer threads than requested: an exception or the 1-thread result
-        variant = CPU_FP64.__class__("CPU-FP64x8", "ref", "CPU", 8)
+        variant = CPU_FP64.__class__("CPU-FP64x8", "CPU", 8)
         run = calc.run(
             variant, model, hkl, ops, {"dt": dtarget}, extra_env={"OMP_THREAD_LIMIT": "4"}, check=False, cache=False
         )

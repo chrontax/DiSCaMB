@@ -6,12 +6,8 @@
 #
 # test-wsl.sh runs it natively, outside a container, with the paths below set.
 #
-# Two builds exist side by side:
-#   test build       installed into the discamb environment; for sycl it is
-#                    the SYCL build that runs Engine4 (CPU_v4) on the GPU
-#   reference build  SYCL=OFF with OpenMP, the CPU-FP64 reference (Engine3).
-#                    For native it is the test build; for sycl it is a second
-#                    build installed into $REF_SITE, selected by PYTHONPATH.
+# pyDiSCaMB is built once. A sycl build runs Engine4 (CPU_v4) on the GPU and,
+# from the same module, the CPU-FP64 reference (Engine3, OpenMP).
 #
 # Inputs (environment):
 #   WORK_DIR       where the source is copied and built (default /work)
@@ -39,8 +35,6 @@ ENV_PREFIX="$MAMBA_ROOT_PREFIX/envs/discamb"
 SOURCE_DIR=${SOURCE_DIR:-/src}
 SRC=${WORK_DIR:-/work}/src
 BUILD=${WORK_DIR:-/work}/build
-REF_BUILD=${WORK_DIR:-/work}/build-ref
-REF_SITE=${WORK_DIR:-/work}/ref-site
 RESULTS=${RESULTS_DIR:-/results}
 CACHE=${CACHE:-/cache}
 SETUP_LOG="$RESULTS/setup.log"
@@ -121,10 +115,10 @@ pip_build() {
 }
 
 build_discamb() {
-    local -a common=(-v "$SRC"
+    local -a args=(-v "$SRC"
         -C "cmake.define.DISCAMB_BUILD_TESTS=OFF"
-        -C "cmake.define.CMAKE_EXPORT_COMPILE_COMMANDS=ON")
-    local -a args=("${common[@]}" -C "build-dir=$BUILD")
+        -C "cmake.define.CMAKE_EXPORT_COMPILE_COMMANDS=ON"
+        -C "build-dir=$BUILD")
     local -a extra_env=()
 
     if [ "$BUILD_KIND" = sycl ]; then
@@ -142,28 +136,11 @@ build_discamb() {
     fi
 
     pip_build "$BUILD_KIND" "$RESULTS/build.log" "${extra_env[@]}" -- "${args[@]}"
-
-    if [ "$BUILD_KIND" = sycl ]; then
-        # CPU-FP64 reference: system compiler, OpenMP, no SYCL, no Engine4.
-        rm -rf "$REF_SITE"
-        pip_build reference "$RESULTS/build-ref.log" -- "${common[@]}" \
-            -C "build-dir=$REF_BUILD" -C "cmake.define.SYCL=OFF" \
-            --no-deps --target "$REF_SITE"
-        export DISCAMB_TEST_REF_SITE="$REF_SITE"
-        export DISCAMB_TEST_REF_BUILD_DIR="$REF_BUILD"
-    else
-        export DISCAMB_TEST_REF_SITE=""
-        export DISCAMB_TEST_REF_BUILD_DIR="$BUILD"
-    fi
     export DISCAMB_TEST_BUILD_DIR="$BUILD"
 }
 
 check_build() {
     "$ENV_EXEC" python -c 'import pydiscamb' || die "pydiscamb does not import"
-    if [ -n "$DISCAMB_TEST_REF_SITE" ]; then
-        PYTHONPATH="$DISCAMB_TEST_REF_SITE" "$ENV_EXEC" python -c 'import pydiscamb' \
-            || die "reference pydiscamb does not import"
-    fi
     log "pydiscamb imports"
     [ "$BUILD_KIND" = sycl ] || return 0
 

@@ -4,10 +4,7 @@ Each image builds pyDiSCaMB once: natively for the cpu backend, with SYCL for
 GPU backends. ``run_in_env`` runs Python in that build; a SYCL build also runs
 the CPU engines, which is how a test compares Engine4 with Engine3. Tests that
 need the SYCL build are marked ``@pytest.mark.sycl`` and skipped elsewhere.
-
-``run_in_env(..., build="ref")`` runs in the reference build instead (SYCL=OFF,
-OpenMP): a second build next to the SYCL one in GPU images, the only build in
-cpu images. Tests marked ``veryslow`` run only with ``--run-veryslow``.
+Tests marked ``veryslow`` run only with ``--run-veryslow``.
 """
 
 import json
@@ -133,22 +130,18 @@ def cache_dir() -> Path:
 
 
 @pytest.fixture(scope="session")
-def build_dirs() -> dict:
-    return {
-        "test": Path(_setting("DISCAMB_TEST_BUILD_DIR")),
-        "ref": Path(_setting("DISCAMB_TEST_REF_BUILD_DIR")),
-    }
+def build_dir() -> Path:
+    return Path(_setting("DISCAMB_TEST_BUILD_DIR"))
 
 
 @pytest.fixture(scope="session")
 def run_in_env(tmp_path_factory):
-    """Return ``run(script, args=(), timeout=None, check=True, build="test",
+    """Return ``run(script, args=(), timeout=None, check=True,
     extra_env=None, cwd=None) -> EnvRun``.
 
     ``script`` is a path to a Python file or a string of Python code.
     """
     env_exec = _setting("DISCAMB_TEST_ENV_EXEC")
-    ref_site = os.environ.get("DISCAMB_TEST_REF_SITE", "")
     # discamb writes scratch files (asignment_struct.xyz) to the working directory
     default_cwd = tmp_path_factory.mktemp("cwd")
 
@@ -157,14 +150,11 @@ def run_in_env(tmp_path_factory):
         args: Sequence[str] = (),
         timeout: Optional[float] = None,
         check: bool = True,
-        build: str = "test",
         extra_env: Optional[dict] = None,
         cwd: Optional[Path] = None,
     ) -> EnvRun:
         target = [str(script)] if isinstance(script, Path) else ["-c", script]
         env = dict(os.environ, **(extra_env or {}))
-        if build == "ref" and ref_site:
-            env["PYTHONPATH"] = ref_site
         start = time.perf_counter()
         proc = subprocess.run(
             [env_exec, "python", *target, *args],
@@ -186,12 +176,12 @@ def run_in_env(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def calc(run_in_env, source_dir, cache_dir, tmp_path_factory):
-    """``sf.Calculator`` for running jobs in either build (see sf.py)."""
+    """``sf.Calculator`` for running structure-factor jobs (see sf.py)."""
     import sf
 
     fingerprints = {
-        "ref": sf.source_fingerprint(source_dir, with_engine4=False),
-        "test": sf.source_fingerprint(source_dir, with_engine4=True),
+        engine: sf.source_fingerprint(source_dir, with_engine4=engine != "CPU")
+        for engine in ("CPU", "CPU_v4")
     }
     return sf.Calculator(
         run_in_env, cache_dir, fingerprints, tmp_path_factory.mktemp("sf")

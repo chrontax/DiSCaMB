@@ -6,9 +6,9 @@ backend decides how pyDiSCaMB is built, once per image:
 - `cpu`: native build with the system compiler, no SYCL toolchain. Always
   available, runs anywhere.
 - `cuda`: SYCL build with DPC++ for NVIDIA GPUs. It runs Engine4 (`CPU_v4`) on
-  the GPU. Next to it the image builds a reference build with the system
-  compiler, `SYCL=OFF` and OpenMP, which provides the CPU-FP64 reference
-  (`CPU` = Engine3), so CPU vs GPU comparisons happen inside this container.
+  the GPU. The same build also runs the CPU-FP64 reference (`CPU` = Engine3,
+  OpenMP), so CPU vs GPU comparisons happen inside this container without a
+  second build.
 - `hip`: the same for AMD GPUs through DPC++'s HIP adapter (ROCm 7.2 runtime).
   HIP code is compiled ahead of time; `test-linux.sh` reads the host's GPU
   architectures from `/sys/class/kfd` and passes them as
@@ -162,13 +162,13 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   `test-wsl.sh` runs it natively with `WORK_DIR`, `RESULTS_DIR` and
   `SOURCE_DIR` set (defaults: the container's `/work`, `/results`, `/src`).
 - `images/common/env-exec cmd...` runs a command in the `discamb` environment.
-- `tests/conftest.py` provides fixtures for tests: `run_in_env(script,
-  build="test"|"ref")` runs Python in the test or reference build (timed);
+- `tests/conftest.py` provides fixtures for tests: `run_in_env(script)`
+  runs Python in the build (timed);
   `calc` runs structure-factor jobs (`tests/sf.py`), `report(dict)` saves a
   test's measurements; also `backend`, `build`, `system`, `results_dir`,
-  `source_dir`, `cache_dir`, `build_dirs`, and the `sycl` and `veryslow` markers.
+  `source_dir`, `cache_dir`, `build_dir`, and the `sycl` and `veryslow` markers.
 - `tests/sf.py` runs `tests/workloads/sf_worker.py` (F, target gradients,
-  timings) in either build and caches reference results; `tests/structures.py`
+  timings) and caches CPU-FP64 results; `tests/structures.py`
   and `tests/models.py` build the test-plan structures (T0, T1, T4, T7, M1-M3,
   tyrosine in the 11 space groups, single-atom probes, dispersed tyrosines),
   `tests/metrics.py` holds e(h), r_g and delta'. Set 6 profiles with Nsight

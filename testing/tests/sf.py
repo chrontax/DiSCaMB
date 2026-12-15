@@ -1,12 +1,12 @@
-"""Running structure-factor jobs in the reference and test builds.
+"""Running structure-factor jobs in the pyDiSCaMB build.
 
 A ``Variant`` is one of the compared calculations (spec 4.1): CPU-FP64 runs
-Engine3 from the reference build (SYCL=OFF, OpenMP), GPU-FP64 runs Engine4
-(``CPU_v4``) from the SYCL build and GPU-MIX the same engine with
-``precision: mixed``. ``Calculator.run`` writes the job files,
-runs ``workloads/sf_worker.py`` in the variant's build and returns the arrays.
-Reference-build results are cached by content (spec 5.1) under the cache
-directory; the key includes a fingerprint of the sources that build depends on.
+Engine3 (OpenMP), GPU-FP64 runs Engine4 (``CPU_v4``) and GPU-MIX the same
+engine with ``precision: mixed``; in GPU images all of them come from the one
+SYCL build. ``Calculator.run`` writes the job files, runs
+``workloads/sf_worker.py`` and returns the arrays. CPU-FP64 results are cached
+by content (spec 5.1) under the cache directory; the key includes a
+fingerprint of the sources the variant's engine depends on.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ _ENGINE4 = "HansenCoppens_SF_Engine4"
 
 
 def source_fingerprint(source_dir: Path, with_engine4: bool) -> str:
-    """Hash of every source file the build reads; Engine4 is compiled only into
-    the SYCL build, so the reference fingerprint leaves it out."""
+    """Hash of every source file the build reads; Engine3 does not use Engine4,
+    so the CPU fingerprint leaves it out."""
     digest = hashlib.sha256()
     for rel in _FINGERPRINT_PATHS:
         root = Path(source_dir) / rel
@@ -62,7 +62,6 @@ def source_fingerprint(source_dir: Path, with_engine4: bool) -> str:
 @dataclass(frozen=True)
 class Variant:
     name: str
-    build: Literal["ref", "test"]
     engine: str
     n_cores: int = 1
     precision: str = "double"
@@ -76,17 +75,22 @@ class Variant:
         kwargs.update(dict(self.options))
         return kwargs
 
+    @property
+    def on_gpu(self) -> bool:
+        """Engine4 runs on the GPU and needs the SYCL build."""
+        return self.engine != "CPU"
+
     def with_options(self, name: str, **options) -> "Variant":
         merged = {**dict(self.options), **options}
         return dataclasses.replace(self, name=name, options=tuple(sorted(merged.items())))
 
 
-CPU_FP64 = Variant("CPU-FP64", "ref", "CPU")
-GPU_FP64 = Variant("GPU-FP64", "test", "CPU_v4")
-GPU_MIX = Variant("GPU-MIX", "test", "CPU_v4", precision="mixed")
+CPU_FP64 = Variant("CPU-FP64", "CPU")
+GPU_FP64 = Variant("GPU-FP64", "CPU_v4")
+GPU_MIX = Variant("GPU-MIX", "CPU_v4", precision="mixed")
 # GPU-MIX with radial functions in FP64 once per reflection instead of tables
 GPU_MIX_RADIAL_FP64 = GPU_MIX.with_options("GPU-MIX-radial-fp64", radial="fp64")
-INTERMEDIATE = Variant("intermediate", "test", "CPU_v4", precision="intermediate")
+INTERMEDIATE = Variant("intermediate", "CPU_v4", precision="intermediate")
 
 
 @dataclass
@@ -160,7 +164,7 @@ class Calculator:
 
         ``arrays`` maps names to complex arrays; an op field whose value is
         one of those names receives the array's file. ``cache`` defaults to
-        True for the reference build."""
+        True for CPU variants."""
         arrays = arrays or {}
         hkl = np.ascontiguousarray(hkl, dtype=np.int32)
         kwargs = {**variant.kwargs(), **model.kwargs}
@@ -173,10 +177,10 @@ class Calculator:
             "arrays": {k: _hash_array(v) for k, v in sorted(arrays.items())},
             "ops": list(ops),
             "env": extra_env or {},
-            "fingerprint": self.fingerprints[variant.build],
+            "fingerprint": self.fingerprints[variant.engine],
         }
         key = hashlib.sha256(json.dumps(key_doc, sort_keys=True).encode()).hexdigest()[:32]
-        use_cache = (variant.build == "ref") if cache is None else cache
+        use_cache = (not variant.on_gpu) if cache is None else cache
         cached = self.cache_dir / "sf" / f"{key}.npz"
         if use_cache and cached.exists():
             info = json.loads(cached.with_suffix(".json").read_text())
@@ -210,7 +214,6 @@ class Calculator:
         run = self.run_in_env(
             WORKER,
             args=[str(job_dir / "job.json"), str(out)],
-            build=variant.build,
             extra_env=extra_env,
             check=check,
             cwd=job_dir,
