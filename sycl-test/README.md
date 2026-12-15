@@ -44,15 +44,15 @@ automate plain pytest, which can also be run by hand, see
 ## Running (Linux)
 
 ```bash
-lib/discamb/testing/test-linux.sh                 # every detected backend x every system
-lib/discamb/testing/test-linux.sh -s ubuntu       # one system
-lib/discamb/testing/test-linux.sh -b cuda         # skip the cpu (native) build
-lib/discamb/testing/test-linux.sh -- -k memory    # extra pytest arguments
-lib/discamb/testing/test-linux.sh -- test_set2_gpu_fp64_port.py   # one set
-lib/discamb/testing/test-linux.sh -- --run-veryslow               # include veryslow tests
-lib/discamb/testing/test-linux.sh --git           # test git sources instead of the local tree
-lib/discamb/testing/test-linux.sh -d              # also show progress, image builds, setup
-lib/discamb/testing/test-linux.sh --gpu-counters  # CAP_SYS_ADMIN for Nsight Compute (test_ps7)
+lib/discamb/sycl-test/test-linux.sh                 # every detected backend x every system
+lib/discamb/sycl-test/test-linux.sh -s ubuntu       # one system
+lib/discamb/sycl-test/test-linux.sh -b cuda         # skip the cpu (native) build
+lib/discamb/sycl-test/test-linux.sh -- -k memory    # extra pytest arguments
+lib/discamb/sycl-test/test-linux.sh -- test_set2_gpu_fp64_port.py   # one set
+lib/discamb/sycl-test/test-linux.sh -- --run-veryslow               # include veryslow tests
+lib/discamb/sycl-test/test-linux.sh --git           # test git sources instead of the local tree
+lib/discamb/sycl-test/test-linux.sh -d              # also show progress, image builds, setup
+lib/discamb/sycl-test/test-linux.sh --gpu-counters  # CAP_SYS_ADMIN for Nsight Compute (test_ps7)
 ```
 
 By default the console shows only pytest output (one line per test, with what
@@ -62,7 +62,7 @@ errors and the final summary. Everything else is always saved: `image-build.log`
 and `run.log` per `<system>-<backend>`; `-d` prints it live as well. Each test
 also writes its measurements to `<test module>/<test name>.json` there.
 
-CPU-FP64 reference results are cached in `testing/cache/<system>-<backend>/`
+CPU-FP64 reference results are cached in `sycl-test/cache/<system>-<backend>/`
 (`-c` to move it), keyed by the job and a hash of the sources the reference
 build depends on, so they are recomputed only after a change to those sources.
 The performance tests keep their baseline (`perf-baseline.json`) there too.
@@ -79,7 +79,7 @@ script installs nothing on the host and refuses to run inside WSL2.
 
 The sycl build enables `TAAM_WITH_GPU_IMP_26` so `HansenCoppens_SF_Engine4`
 (engine `CPU_v4`) is compiled. Logs, build
-logs and `junit.xml` land in `testing/results/<timestamp>/<system>-<backend>/`.
+logs and `junit.xml` land in `sycl-test/results/<timestamp>/<system>-<backend>/`.
 
 `--git` clones `PYDISCAMB_REPO@PYDISCAMB_REF` (default discamb-project/pyDiSCaMB
 `main`) and swaps the `lib/discamb` submodule for `DISCAMB_REPO@DISCAMB_REF`
@@ -94,13 +94,13 @@ reuses the docker setup: a backend's settings are the `ENV` of its
 and the environment into `~/.cache/discamb-testing/<backend>` (redone only when
 `provision.sh`, `environment.yml` or the DPC++ version change), and
 `run-tests.sh` builds pyDiSCaMB and runs pytest. Results land in
-`testing/results/<timestamp>/ubuntu-<backend>/`, with `provision.log` instead
+`sycl-test/results/<timestamp>/ubuntu-<backend>/`, with `provision.log` instead
 of `image-build.log`.
 
 ```bash
-lib/discamb/testing/test-wsl.sh                   # every detected backend
-lib/discamb/testing/test-wsl.sh -b cuda           # one backend
-lib/discamb/testing/test-wsl.sh -c /path/cache    # another cache directory
+lib/discamb/sycl-test/test-wsl.sh                   # every detected backend
+lib/discamb/sycl-test/test-wsl.sh -b cuda           # one backend
+lib/discamb/sycl-test/test-wsl.sh -c /path/cache    # another cache directory
 ```
 
 `-p`, `-o`, `-g`, `-d` and `-- pytest-args` work as in `test-linux.sh`.
@@ -130,19 +130,19 @@ The tests are plain pytest over the pyDiSCaMB installed in the Python that
 runs them; nothing has to be exported. From the pyDiSCaMB tree:
 
 ```bash
-micromamba create -n discamb -f lib/discamb/testing/images/common/environment.yml
+micromamba create -n discamb -f lib/discamb/sycl-test/images/common/environment.yml
 micromamba activate discamb
 
 # cpu (native) build
-BUILD_KIND=native lib/discamb/testing/images/common/build-pydiscamb.sh .
+BUILD_KIND=native lib/discamb/sycl-test/images/common/build-pydiscamb.sh .
 
 # or a sycl build, e.g. for an NVIDIA GPU
 export DPCPP_ROOT=/path/to/dpcpp
 BUILD_KIND=sycl SYCL_TARGETS=nvptx64-nvidia-cuda \
-    lib/discamb/testing/images/common/build-pydiscamb.sh .
+    lib/discamb/sycl-test/images/common/build-pydiscamb.sh .
 export LD_LIBRARY_PATH="$DPCPP_ROOT/lib:$CONDA_PREFIX/lib" ONEAPI_DEVICE_SELECTOR='cuda:*'
 
-cd lib/discamb/testing/tests
+cd lib/discamb/sycl-test/tests
 pytest -s test_set1_preparation.py        # or any pytest selection
 ```
 
@@ -157,8 +157,8 @@ The tests find their settings themselves: the build (`sycl` or `native`) from
 whether the installed module links the SYCL runtime, the backend from
 `ONEAPI_DEVICE_SELECTOR` (else the first of `nvidia-smi`, amdgpu sysfs, Intel
 fdinfo found; `cpu` for a native build), the system from `/etc/os-release`,
-WSL2 from `/proc/version`. Measurements go to `testing/results/local/` and
-CPU-FP64 results and performance baselines to `testing/cache/local/`;
+WSL2 from `/proc/version`. Measurements go to `sycl-test/results/local/` and
+CPU-FP64 results and performance baselines to `sycl-test/cache/local/`;
 `--results-dir` and `--cache-dir` move them.
 
 ## Layout

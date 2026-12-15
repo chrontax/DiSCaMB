@@ -46,14 +46,14 @@ def pytest_addoption(parser):
         "--results-dir",
         type=Path,
         default=TESTING_DIR / "results" / "local",
-        help="where tests write their measurements (default: testing/results/local)",
+        help="where tests write their measurements (default: sycl-test/results/local)",
     )
     parser.addoption(
         "--cache-dir",
         type=Path,
         default=TESTING_DIR / "cache" / "local",
         help="CPU-FP64 results and performance baselines kept between runs "
-        "(default: testing/cache/local)",
+        "(default: sycl-test/cache/local)",
     )
 
 
@@ -66,7 +66,7 @@ def _installed_build() -> str:
     if not modules:
         raise pytest.UsageError(
             f"pyDiSCaMB is not installed for {sys.executable}; "
-            "build it with testing/images/common/build-pydiscamb.sh"
+            "build it with sycl-test/images/common/build-pydiscamb.sh"
         )
     ldd = subprocess.run(["ldd", str(modules[0])], capture_output=True, text=True).stdout
     return "sycl" if "libsycl" in ldd else "native"
@@ -153,7 +153,7 @@ def results_dir(pytestconfig) -> Path:
 
 @pytest.fixture(scope="session")
 def source_dir() -> Path:
-    """The pyDiSCaMB tree these tests belong to (testing/ is in lib/discamb)."""
+    """The pyDiSCaMB tree these tests belong to (sycl-test/ is in lib/discamb)."""
     return TESTING_DIR.parents[2]
 
 

@@ -1,5 +1,5 @@
 # Ubuntu test image for the cpu backend: pyDiSCaMB built with the system
-# compiler, no SYCL toolchain. Build context: testing/images/
+# compiler, no SYCL toolchain. Build context: sycl-test/images/
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \

@@ -1,4 +1,4 @@
-# Ubuntu + Intel GPU (Level Zero) test image. Build context: testing/images/
+# Ubuntu + Intel GPU (Level Zero) test image. Build context: sycl-test/images/
 # Level Zero over Intel's compute-runtime, JIT SPIR-V (spir64) so one build runs
 # on integrated Xe and Arc alike. Xe-LP/Xe-LPG integrated GPUs and Arc A-series
 # have no FP64 hardware; the two compute-runtime settings below turn on its FP64

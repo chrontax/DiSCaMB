@@ -24,8 +24,8 @@ Options:
   -b, --backends LIST     comma-separated backends to restrict to (default: all
                           detected; supported: ${SUPPORTED_BACKENDS[*]})
   -p, --pydiscamb-dir DIR pyDiSCaMB tree to test (default: $(cd "$SCRIPT_DIR/../../.." && pwd))
-  -o, --output-dir DIR    where logs and results go (default: testing/results/<timestamp>)
-  -c, --cache-dir DIR     reference results reused between runs (default: testing/cache)
+  -o, --output-dir DIR    where logs and results go (default: sycl-test/results/<timestamp>)
+  -c, --cache-dir DIR     reference results reused between runs (default: sycl-test/cache)
   -g, --git               test sources cloned from git instead of the local tree;
                           honours PYDISCAMB_REPO, PYDISCAMB_REF, DISCAMB_REPO, DISCAMB_REF
   -d, --debug             also show progress, image builds and container setup

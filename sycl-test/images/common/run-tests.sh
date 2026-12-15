@@ -3,7 +3,7 @@
 # discamb environment with build-pydiscamb.sh (BUILD_KIND=native: system
 # compiler; sycl: DPC++ for $SYCL_TARGETS), checks that it imports and, for
 # sycl, that the SYCL runtime sees a $TEST_BACKEND device, then runs pytest over
-# lib/discamb/testing/tests the way it is run by hand, inside env-exec.
+# lib/discamb/sycl-test/tests the way it is run by hand, inside env-exec.
 #
 # test-wsl.sh runs it natively, outside a container, with the paths below set.
 #
@@ -74,8 +74,8 @@ prepare_source() {
             tar -C "$SOURCE_DIR" \
                 --exclude=./build \
                 --exclude=./lib/discamb/build \
-                --exclude=./lib/discamb/testing/results \
-                --exclude=./lib/discamb/testing/cache \
+                --exclude=./lib/discamb/sycl-test/results \
+                --exclude=./lib/discamb/sycl-test/cache \
                 --exclude=.cache \
                 --exclude=__pycache__ \
                 -cf - . | tar -C "$SRC" -xf -
@@ -123,7 +123,7 @@ check_build() {
 }
 
 run_tests() {
-    local tests_dir="$SRC/lib/discamb/testing/tests"
+    local tests_dir="$SRC/lib/discamb/sycl-test/tests"
     [ -d "$tests_dir" ] || die "test directory $tests_dir does not exist"
 
     local -a extra=()

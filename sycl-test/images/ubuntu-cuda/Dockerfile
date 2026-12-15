@@ -1,4 +1,4 @@
-# Ubuntu + CUDA test image. Build context: testing/images/
+# Ubuntu + CUDA test image. Build context: sycl-test/images/
 # DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below.
 ARG CUDA_VERSION=12.9.2
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04

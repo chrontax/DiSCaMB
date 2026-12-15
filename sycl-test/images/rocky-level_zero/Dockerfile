@@ -1,26 +1,30 @@
-# Rocky Linux + ROCm (HIP) test image. Build context: testing/images/
-# SYCL_TARGETS (amd_gpu_<gfx>) is passed by test-linux.sh at run time: HIP code
-# is compiled ahead of time for the host's GPU architectures.
+# Rocky Linux + Intel GPU (Level Zero) test image. Build context: sycl-test/images/
+# Level Zero over Intel's compute-runtime, JIT SPIR-V (spir64) so one build runs
+# on integrated Xe and Arc alike. Xe-LP/Xe-LPG integrated GPUs and Arc A-series
+# have no FP64 hardware; the two compute-runtime settings below turn on its FP64
+# emulation (Xe2: Arc B-series, Lunar Lake, has native FP64). The persistent
+# SYCL cache keeps JIT results across processes, so the warm-up carries over.
+# Intel's GPU repository has no RHEL 10 section; EPEL 10 packages the stack.
 # DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below; its
-# HIP adapter links libamdhip64.so.7, hence ROCm 7.x (AMD ships only 7.x for
-# Rocky Linux 10).
+# Level Zero adapter is built into the SYCL runtime.
 FROM rockylinux/rockylinux:10
 
-ARG ROCM_VERSION=7.2.4
 ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
     DPCPP_ROOT=/opt/dpcpp \
     DPCPP_URL=https://github.com/chrontax/DiSCaMB/releases/download/toolchain-b76d4c434346735e16e94fa28b7db7e9f0b42afd/b76d4c434346735e16e94fa28b7db7e9f0b42afd-CU13.5-RocM10.2-static-noble.tar.zst \
     TEST_SYSTEM=rocky \
-    TEST_BACKEND=hip \
-    BUILD_KIND=sycl
+    TEST_BACKEND=level_zero \
+    BUILD_KIND=sycl \
+    SYCL_TARGETS=spir64 \
+    SYCL_CACHE_PERSISTENT=1 \
+    OverrideDefaultFP64Settings=1 \
+    IGC_EnableDPEmulation=1
 
-RUN printf '[rocm]\nname=ROCm %s\nbaseurl=https://repo.radeon.com/rocm/el10/%s/main\nenabled=1\ngpgcheck=1\ngpgkey=https://repo.radeon.com/rocm/rocm.gpg.key\n' \
-        "$ROCM_VERSION" "$ROCM_VERSION" >/etc/yum.repos.d/rocm.repo \
+RUN dnf install -y epel-release \
     && dnf install -y --allowerasing \
         gcc gcc-c++ make git curl ca-certificates bzip2 tar zstd findutils \
-        hip-runtime-amd rocm-device-libs rocminfo \
-    && dnf clean all \
-    && echo /opt/rocm/lib >/etc/ld.so.conf.d/rocm.conf && ldconfig
+        oneapi-level-zero intel-level-zero intel-opencl \
+    && dnf clean all
 
 # Own layer, so changes to the environment do not download DPC++ again.
 COPY common/install-toolchain.sh /opt/discamb-testing/

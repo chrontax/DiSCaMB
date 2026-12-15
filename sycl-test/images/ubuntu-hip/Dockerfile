@@ -1,4 +1,4 @@
-# Ubuntu + ROCm (HIP) test image. Build context: testing/images/
+# Ubuntu + ROCm (HIP) test image. Build context: sycl-test/images/
 # SYCL_TARGETS (amd_gpu_<gfx>) is passed by test-linux.sh at run time: HIP code
 # is compiled ahead of time for the host's GPU architectures.
 # DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below; its

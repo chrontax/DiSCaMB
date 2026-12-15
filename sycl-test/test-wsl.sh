@@ -25,7 +25,7 @@ Options:
   -b, --backends LIST     comma-separated backends to restrict to (default: all
                           detected; supported: ${SUPPORTED_BACKENDS[*]})
   -p, --pydiscamb-dir DIR pyDiSCaMB tree to test (default: $(cd "$SCRIPT_DIR/../../.." && pwd))
-  -o, --output-dir DIR    where logs and results go (default: testing/results/<timestamp>)
+  -o, --output-dir DIR    where logs and results go (default: sycl-test/results/<timestamp>)
   -c, --cache-dir DIR     where micromamba, DPC++ and the environments go
                           (default: \${XDG_CACHE_HOME:-~/.cache}/discamb-testing)
   -g, --git               test sources cloned from git instead of the local tree;

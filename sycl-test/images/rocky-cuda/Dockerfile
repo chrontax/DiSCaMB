@@ -1,4 +1,4 @@
-# Rocky Linux + CUDA test image. Build context: testing/images/
+# Rocky Linux + CUDA test image. Build context: sycl-test/images/
 # NVIDIA publishes Rocky Linux 10 images only for CUDA 13.x.
 # DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below.
 ARG CUDA_VERSION=13.4.3
