@@ -125,10 +125,11 @@ def _commit(repo: Path) -> dict:
     return {"commit": commit, "dirty": bool(_git(repo, "status", "--porcelain", "--untracked-files=no"))}
 
 
-def _compiler(build_dir: Path) -> str:
-    cache = (build_dir / "CMakeCache.txt").read_text().splitlines()
-    path = next(line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_CXX_COMPILER:"))
-    return f"{path}: {_cmd(path, '--version').splitlines()[0]}"
+def _compiler(run_in_env) -> str:
+    """The compilers the installed module records in its ELF .comment section."""
+    module = run_in_env("import pydiscamb._cpp_module as m; print(m.__file__)").stdout.strip()
+    comment = _cmd("readelf", "-p", ".comment", module)
+    return "; ".join(sorted({m.group(1) for m in re.finditer(r"^\s*\[\s*\w+\]\s+(.+?)\s*$", comment, re.M)}))
 
 
 def _rocminfo_gpu(out: str) -> str:
@@ -186,7 +187,7 @@ def _gpu(backend: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def metadata(source_dir, build_dir, build, system, backend):
+def metadata(source_dir, run_in_env, build, system, backend):
     cpu = next(
         (line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
          if line.startswith("model name")),
@@ -198,7 +199,7 @@ def metadata(source_dir, build_dir, build, system, backend):
         "build": build,
         "discamb": _commit(Path(source_dir) / "lib/discamb"),
         "pydiscamb": _commit(Path(source_dir)),
-        "compiler": _compiler(build_dir),
+        "compiler": _compiler(run_in_env),
         "sycl": f"DPC++ {os.environ['DPCPP_VERSION']}" if os.environ.get("DPCPP_VERSION") else None,
         "gpu": gpu or None,
         "cpu": {"model": cpu, "logical_cores": os.cpu_count(), "engine": "Engine3 (CPU)", "openmp": True},

@@ -130,11 +130,6 @@ def cache_dir() -> Path:
 
 
 @pytest.fixture(scope="session")
-def build_dir() -> Path:
-    return Path(_setting("DISCAMB_TEST_BUILD_DIR"))
-
-
-@pytest.fixture(scope="session")
 def run_in_env(tmp_path_factory):
     """Return ``run(script, args=(), timeout=None, check=True,
     extra_env=None, cwd=None) -> EnvRun``.

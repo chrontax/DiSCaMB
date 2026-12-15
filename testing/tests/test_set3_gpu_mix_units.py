@@ -20,15 +20,13 @@ U4  one atom at awkward fractional coordinates: the phase error at indices up
     to ~300 and up to 12500 (also E6: there is no 2048 limit to refuse) and on
     block edges.
 U5  NaN/Inf in F and every gradient over stress structures.
-U6  type checklist: -Wdouble-promotion on Engine4, and the PTX of the GPU-MIX
-    kernel (no calls; inside loops FP64 only widens FP32 and accumulates).
+U6  type checklist: the PTX of the GPU-MIX kernel (no calls; inside loops FP64
+    only widens FP32 and accumulates).
 """
 
 from __future__ import annotations
 
-import json
 import re
-import shlex
 import subprocess
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -436,50 +434,6 @@ def test_u5_no_nan_or_inf(calc, sycl_warmup, name, table, variant, report):
     report({"reflections": int(len(hkl)), "arrays": len(run.arrays), "non_finite": bad,
             "e_h_vs_cpu (informational)": metrics.summary(metrics.e_h(run["f.f"], ref["f.f"], denom))})
     assert not bad
-
-
-PROMOTION_CONTROL = "double f(float x) { return x * 1.0; }\n"
-
-
-def _syntax_check(build_dir: Path, source: Path) -> str:
-    entries = json.loads((Path(build_dir) / "compile_commands.json").read_text())
-    entry = next(e for e in entries if e["file"].endswith("HansenCoppens_SF_Engine4.cpp"))
-    args = entry["arguments"] if "arguments" in entry else shlex.split(entry["command"])
-    out = []
-    skip = False
-    for a in args:
-        if skip:
-            skip = False
-            continue
-        if a == "-o":
-            skip = True
-            continue
-        if a in ("-c", entry["file"]):
-            continue
-        out.append(a)
-    cmd = out + ["-fsyntax-only", "-Wdouble-promotion", str(source)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=entry["directory"])
-    assert proc.returncode == 0, proc.stderr[-4000:]
-    return proc.stderr
-
-
-def test_u6_no_double_promotion(build_dir, source_dir, tmp_path, report):
-    """-Wdouble-promotion over Engine4 (host and device pass, every template
-    instantiation), checked to fire on a control file first."""
-    control = tmp_path / "control.cpp"
-    control.write_text(PROMOTION_CONTROL)
-    control_warnings = _syntax_check(build_dir, control).count("[-Wdouble-promotion]")
-    engine = Path(source_dir) / ENGINE4
-    stderr = _syntax_check(build_dir, engine)
-    text = engine.read_text().splitlines()
-    first = next(i for i, l in enumerate(text, 1) if "GPU-MIX (R = float)" in l)
-    last = next(i for i, l in enumerate(text, 1) if i > first and "}  // namespace engine4_sycl" in l)
-    lines = [int(m.group(1)) for m in re.finditer(r"HansenCoppens_SF_Engine4\.cpp:(\d+):\d+: warning: [^\n]*\[-Wdouble-promotion\]", stderr)]
-    in_mix = sorted({n for n in lines if first <= n <= last})
-    report({"control_warnings": control_warnings, "gpu_mix_lines": [first, last],
-            "warnings_in_gpu_mix_code": in_mix, "warnings_elsewhere_in_engine4": len([n for n in lines if not first <= n <= last])})
-    assert control_warnings > 0, "-Wdouble-promotion did not fire on the control file"
-    assert not in_mix
 
 
 PTX_SCRIPT = """

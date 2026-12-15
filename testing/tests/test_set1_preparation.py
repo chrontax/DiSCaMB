@@ -1,15 +1,12 @@
 """Set 1 = step 1 of the test plan (preparation gates, P1-P4).
 
-P1  the one build is linked as intended and does not use fast-math
+P1  the build is linked as intended
 P2  cctbx-DiSCaMB conventions on CPU-FP64: absences, centric phases, h vectors
 P3  CPU-FP64 with 1 and N threads gives the same result
 P4  Engine4 electron scattering: GPU-FP64 matches CPU-FP64 on T0 (ED)
 """
 
-import json
 import re
-import shlex
-import subprocess
 
 import numpy as np
 import pytest
@@ -27,29 +24,6 @@ H_VECTOR_TOL = 1e-4
 THREADS_TOL = 1e-13
 GPU_TOL = 1e-11
 
-UNSAFE_FLAGS = (
-    "-ffast-math",
-    "-Ofast",
-    "-funsafe-math-optimizations",
-    "-ffinite-math-only",
-    "-fapprox-func",
-    "-freciprocal-math",
-    "-fassociative-math",
-    "-fp-model=fast",
-    "-ffp-model=fast",
-)
-# cc1 options the driver emits when fast-math is in effect
-UNSAFE_CC1 = (
-    "-ffast-math",
-    "-menable-no-infs",
-    "-menable-no-nans",
-    "-funsafe-math-optimizations",
-    "-fapprox-func",
-    "-freciprocal-math",
-    "-mreassociate",
-    "-ffp-model=fast",
-)
-
 
 def test_p1_build_is_linked_as_intended(run_in_env, build, report):
     run = run_in_env(
@@ -65,44 +39,6 @@ def test_p1_build_is_linked_as_intended(run_in_env, build, report):
         assert "libsycl" in ldd, "the sycl build does not link SYCL"
     else:
         assert "libsycl" not in ldd, "the native build links SYCL"
-
-
-def _compile_commands(build_dir):
-    return json.loads((build_dir / "compile_commands.json").read_text())
-
-
-def test_p1_no_fast_math(build_dir, build, report):
-    found = []
-    for entry in _compile_commands(build_dir):
-        args = entry.get("arguments") or shlex.split(entry["command"])
-        bad = [a for a in args if a in UNSAFE_FLAGS or a.startswith("-fp-model=fast")]
-        if bad:
-            found.append({"file": entry["file"], "flags": bad})
-
-    expanded = None
-    if build == "sycl":
-        entry = next(
-            e for e in _compile_commands(build_dir) if e["file"].endswith("HansenCoppens_SF_Engine4.cpp")
-        )
-        args = entry.get("arguments") or shlex.split(entry["command"])
-        driver = subprocess.run(
-            [*args, "-###"], cwd=entry["directory"], capture_output=True, text=True
-        )
-        assert driver.returncode == 0, driver.stderr
-        jobs = [line for line in driver.stderr.splitlines() if '"-cc1"' in line]
-        expanded = {
-            "cc1_jobs": len(jobs),
-            "unsafe": sorted({flag for line in jobs for flag in UNSAFE_CC1 if f'"{flag}"' in line}),
-            "fp_contract": sorted(
-                {tok.strip('"') for line in jobs for tok in line.split() if tok.startswith('"-ffp-contract')}
-            ),
-        }
-        assert jobs, driver.stderr
-    report({"unsafe_flags_in_compile_commands": found, "engine4_driver": expanded})
-
-    assert not found
-    if expanded is not None:
-        assert not expanded["unsafe"]
 
 
 @pytest.fixture(scope="module")

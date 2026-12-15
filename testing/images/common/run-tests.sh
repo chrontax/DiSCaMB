@@ -117,7 +117,6 @@ pip_build() {
 build_discamb() {
     local -a args=(-v "$SRC"
         -C "cmake.define.DISCAMB_BUILD_TESTS=OFF"
-        -C "cmake.define.CMAKE_EXPORT_COMPILE_COMMANDS=ON"
         -C "build-dir=$BUILD")
     local -a extra_env=()
 
@@ -136,7 +135,6 @@ build_discamb() {
     fi
 
     pip_build "$BUILD_KIND" "$RESULTS/build.log" "${extra_env[@]}" -- "${args[@]}"
-    export DISCAMB_TEST_BUILD_DIR="$BUILD"
 }
 
 check_build() {

@@ -166,7 +166,7 @@ filesystem: under `/mnt/<drive>` builds are very slow; the script warns.
   runs Python in the build (timed);
   `calc` runs structure-factor jobs (`tests/sf.py`), `report(dict)` saves a
   test's measurements; also `backend`, `build`, `system`, `results_dir`,
-  `source_dir`, `cache_dir`, `build_dir`, and the `sycl` and `veryslow` markers.
+  `source_dir`, `cache_dir`, and the `sycl` and `veryslow` markers.
 - `tests/sf.py` runs `tests/workloads/sf_worker.py` (F, target gradients,
   timings) and caches CPU-FP64 results; `tests/structures.py`
   and `tests/models.py` build the test-plan structures (T0, T1, T4, T7, M1-M3,
