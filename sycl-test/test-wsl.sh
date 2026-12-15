@@ -73,9 +73,12 @@ windows_dedicated_gpu() {
 # what to install (when the GPU is there) and fails.
 
 # The CUDA toolkit is needed at build time: DPC++ compiles for nvptx64 against
-# /usr/local/cuda. The driver is the Windows one (libcuda, nvidia-smi in
-# /usr/lib/wsl/lib).
+# /usr/local/cuda, which must be the CUDA version of the ubuntu-cuda image (the
+# one the toolchain is built with). The driver is the Windows one (libcuda,
+# nvidia-smi in /usr/lib/wsl/lib).
 detect_cuda() {
+    local want have
+    want=$(sed -n 's/^ARG CUDA_VERSION=\([0-9]*\.[0-9]*\).*/\1/p' "$IMAGES_DIR/ubuntu-cuda/Dockerfile")
     if ! command -v nvidia-smi >/dev/null || ! nvidia-smi -L 2>/dev/null | grep -q '^GPU'; then
         if grep -q NVIDIA <<<"$windows_gpus"; then
             warn "Windows reports an NVIDIA GPU but nvidia-smi does not work in WSL (Windows NVIDIA driver too old?); skipping cuda"
@@ -84,26 +87,35 @@ detect_cuda() {
     fi
     if [ "$DEBUG" = 1 ]; then nvidia-smi -L | sed 's/^/    /'; fi
     if [ ! -x /usr/local/cuda/bin/nvcc ]; then
-        warn "NVIDIA GPU found but no CUDA toolkit in /usr/local/cuda; install cuda-toolkit-12-9 from NVIDIA's wsl-ubuntu repository (never a Linux driver); skipping cuda"
+        warn "NVIDIA GPU found but no CUDA toolkit in /usr/local/cuda; install cuda-toolkit-${want/./-} (see README.md; never a Linux driver); skipping cuda"
+        return 1
+    fi
+    have=$(/usr/local/cuda/bin/nvcc --version | sed -n 's/.*release \([0-9]*\.[0-9]*\),.*/\1/p')
+    if [ "$have" != "$want" ]; then
+        warn "/usr/local/cuda is CUDA $have, the images and the DPC++ toolchain use CUDA $want; install cuda-toolkit-${want/./-} (see README.md) and point /usr/local/cuda at it; skipping cuda"
         return 1
     fi
 }
 
-# ROCm 6.4 for WSL (amdgpu-install --usecase=wsl,rocm): its HSA runtime reaches
-# the GPU through the Windows driver; 6.x because the prebuilt DPC++ HIP
-# adapter links libamdhip64.so.6. HIP code is compiled ahead of time for the
-# architectures rocminfo reports (amd_gpu_<gfx>, one per distinct GPU).
+# ROCm 7.x with librocdxg, which reaches the GPU through the Windows driver
+# (/dev/dxg); 7.x because the DPC++ HIP adapter links libamdhip64.so.7 (the
+# legacy ROCm 6.x WSL runtime cannot load it). HIP code is compiled ahead of
+# time for the architectures rocminfo reports (amd_gpu_<gfx>, one per GPU).
 hip_sycl_targets=""
 detect_hip() {
     windows_dedicated_gpu 'Radeon.*\b(RX|PRO)\b' 'AMD|Radeon' hip || return 1
-    if [ ! -e /opt/rocm/lib/libamdhip64.so.6 ]; then
-        warn "dedicated Radeon GPU found but no ROCm 6.x in /opt/rocm; install ROCm 6.4.4 for WSL (amdgpu-install -y --usecase=wsl,rocm --no-dkms); skipping hip"
+    if [ ! -e /opt/rocm/lib/libamdhip64.so.7 ]; then
+        warn "dedicated Radeon GPU found but no ROCm 7.x in /opt/rocm (the DPC++ HIP adapter needs libamdhip64.so.7); install ROCm 7.2.x and librocdxg, see README.md; skipping hip"
+        return 1
+    fi
+    if [ ! -e /opt/rocm/lib/librocdxg.so ]; then
+        warn "dedicated Radeon GPU found but no librocdxg in /opt/rocm/lib (ROCm's WSL bridge to the Windows driver); install the rocdxg-roct package from github.com/ROCm/librocdxg releases; skipping hip"
         return 1
     fi
     hip_sycl_targets=$(/opt/rocm/bin/rocminfo 2>/dev/null \
         | awk '$1 == "Name:" && $2 ~ /^gfx[0-9a-f]+$/ { print "amd_gpu_" $2 }' | sort -u | paste -sd ',')
     if [ -z "$hip_sycl_targets" ]; then
-        warn "dedicated Radeon GPU found but rocminfo sees no GPU agent (ROCm installed without the WSL runtime, hsa-runtime-rocr4wsl-amdgpu?); skipping hip"
+        warn "dedicated Radeon GPU found but rocminfo sees no GPU agent (librocdxg not loaded, or the Windows Adrenalin driver older than 26.2.2?); skipping hip"
         return 1
     fi
     log "hip: SYCL_TARGETS=$hip_sycl_targets"
@@ -184,6 +196,8 @@ done
 # nvidia-smi and the Windows drivers' libraries live here; WSL usually puts
 # it on PATH, but not in every shell.
 export PATH="/usr/lib/wsl/lib:$PATH"
+# ROCm before 7.13 loads librocdxg (hip under WSL) only when asked to.
+export HSA_ENABLE_DXG_DETECTION=1
 
 if [ "$SOURCE_MODE" = local ]; then
     PYDISCAMB_DIR=$(cd "$PYDISCAMB_DIR" && pwd)

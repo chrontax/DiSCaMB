@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Container entrypoint: prepares the pyDiSCaMB source, builds it into the
-# discamb environment with build-pydiscamb.sh (BUILD_KIND=native: system
+# Container entrypoint: prepares the pyDiSCaMB source, for sycl checks with
+# check-backend.sh that the GPU runtime matches the DPC++ toolchain, builds it
+# into the discamb environment with build-pydiscamb.sh (BUILD_KIND=native: system
 # compiler; sycl: DPC++ for $SYCL_TARGETS), checks that it imports and, for
 # sycl, that the SYCL runtime sees a $TEST_BACKEND device, then runs pytest over
 # lib/discamb/sycl-test/tests the way it is run by hand, inside env-exec.
@@ -99,6 +100,13 @@ prepare_source() {
         || die "lib/discamb has no SYCL build option; is it the chrontax/DiSCaMB fork?"
 }
 
+check_backend() {
+    [ "$BUILD_KIND" = sycl ] || return 0
+    local out
+    out=$("$ENV_EXEC" "$HERE/check-backend.sh" "$TEST_BACKEND" 2>&1) || die "$out"
+    log "$out"
+}
+
 build_discamb() {
     local logfile="$RESULTS/build.log" start=$SECONDS
     log "building pyDiSCaMB ($BUILD_KIND) (log: $(basename "$logfile"))"
@@ -145,6 +153,7 @@ run_tests() {
 mkdir -p "$RESULTS"
 log "build: $BUILD_KIND${DPCPP_URL:+ (DPC++ ${DPCPP_URL##*/})}, source mode: $SOURCE_MODE"
 prepare_source
+check_backend
 build_discamb
 check_build
 run_tests

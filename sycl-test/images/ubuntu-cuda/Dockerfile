@@ -1,6 +1,7 @@
 # Ubuntu + CUDA test image. Build context: sycl-test/images/
-# DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below.
-ARG CUDA_VERSION=12.9.2
+# DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below,
+# built with CUDA 13.5; the kernels are compiled with the same CUDA version.
+ARG CUDA_VERSION=13.5.0
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -31,6 +32,6 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libdw1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY common/env-exec common/build-pydiscamb.sh common/run-tests.sh /opt/discamb-testing/
+COPY common/env-exec common/check-backend.sh common/build-pydiscamb.sh common/run-tests.sh /opt/discamb-testing/
 WORKDIR /work
 ENTRYPOINT ["/opt/discamb-testing/run-tests.sh"]

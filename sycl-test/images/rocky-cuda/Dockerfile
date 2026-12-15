@@ -1,7 +1,8 @@
 # Rocky Linux + CUDA test image. Build context: sycl-test/images/
 # NVIDIA publishes Rocky Linux 10 images only for CUDA 13.x.
-# DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below.
-ARG CUDA_VERSION=13.4.3
+# DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below,
+# built with CUDA 13.5; the kernels are compiled with the same CUDA version.
+ARG CUDA_VERSION=13.5.0
 FROM nvidia/cuda:${CUDA_VERSION}-devel-rockylinux10
 
 ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
@@ -28,6 +29,6 @@ RUN /opt/discamb-testing/provision.sh
 # The nsys report importer of the CUDA image needs libdw (set 6 profiling).
 RUN dnf install -y elfutils-libs && dnf clean all
 
-COPY common/env-exec common/build-pydiscamb.sh common/run-tests.sh /opt/discamb-testing/
+COPY common/env-exec common/check-backend.sh common/build-pydiscamb.sh common/run-tests.sh /opt/discamb-testing/
 WORKDIR /work
 ENTRYPOINT ["/opt/discamb-testing/run-tests.sh"]

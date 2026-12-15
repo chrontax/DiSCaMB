@@ -72,7 +72,8 @@ NVIDIA Container Toolkit registered with docker, either as the `nvidia` runtime
 (`sudo nvidia-ctk runtime configure --runtime=docker`, restart docker) or as a
 CDI spec (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`). The
 script uses whichever is present; it does not use `--gpus all`, which fails on
-Docker 29 without a CDI spec. `hip` needs the amdgpu kernel driver (`/dev/kfd`
+Docker 29 without a CDI spec. The NVIDIA driver must support CUDA 13.5 (see
+[Backend versions](#backend-versions)). `hip` needs the amdgpu kernel driver (`/dev/kfd`
 and the dedicated GPUs' render nodes are passed to the container); `level_zero`
 needs the i915 or xe kernel driver (the Arc GPUs' render nodes are passed). The
 script installs nothing on the host and refuses to run inside WSL2.
@@ -112,8 +113,8 @@ WSL); the distro needs:
 | Backend | Ubuntu packages in the WSL distro |
 |---|---|
 | all | `build-essential git curl ca-certificates bzip2 tar zstd` |
-| `cuda` | CUDA toolkit in `/usr/local/cuda` (`cuda-toolkit-12-9` from NVIDIA's `wsl-ubuntu` repository, the version the images use) |
-| `hip` | ROCm 6.4.4 for WSL: `amdgpu-install` 6.4.4, then `sudo amdgpu-install -y --usecase=wsl,rocm --no-dkms` (installs AMD's WSL HSA runtime `hsa-runtime-rocr4wsl-amdgpu`); remove Ubuntu's own `libhsa-runtime64-1` if present, it shadows ROCm's |
+| `cuda` | CUDA 13.5 toolkit in `/usr/local/cuda`, the version of the images (`test-wsl.sh` reads it from `images/ubuntu-cuda/Dockerfile` and skips `cuda` on another version): the `cuda-toolkit-13-5` package. NVIDIA's `wsl-ubuntu` repository stops at 13.3, so take it from the `ubuntu2404` repository; install only that toolkit package there, never `cuda`, `cuda-13-5` or `cuda-drivers`, which bring a Linux driver ([CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html), option 2) |
+| `hip` | ROCm 7.2.x (AMD's [ROCm on WSL](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/wsl/howto_wsl.html) route: the Windows Adrenalin driver 26.2.2 or newer, ROCm from AMD's Ubuntu repository, then the `rocdxg-roct` package from [librocdxg's releases](https://github.com/ROCm/librocdxg/releases)); the legacy ROCm 6.x WSL runtime (`hsa-runtime-rocr4wsl-amdgpu`) does not work, its `libamdhip64.so.6` is not what the toolchain links. `test-wsl.sh` sets `HSA_ENABLE_DXG_DETECTION=1`, which ROCm before 7.13 needs to use librocdxg |
 | `level_zero` | `libze1 libze-intel-gpu1 intel-opencl-icd` from `ppa:kobuk-team/intel-graphics`, as in the ubuntu image |
 
 WSL2 has no PCI bus and no per-GPU device node (every GPU is behind
@@ -151,7 +152,11 @@ environment, reusing `<pyDiSCaMB dir>/build`. The DPC++ toolchain is the
 release asset named by `DPCPP_URL` in the sycl images' Dockerfiles;
 `images/common/install-toolchain.sh <url> <dest>` unpacks it. For `hip` use
 `SYCL_TARGETS=amd_gpu_<gfx>` and `ONEAPI_DEVICE_SELECTOR='hip:*'`; for
-`level_zero`, `spir64` and `'level_zero:*'`.
+`level_zero`, `spir64` and `'level_zero:*'`. Before building, check that the
+installed GPU runtime matches the toolchain (see
+[Backend versions](#backend-versions)):
+`images/common/check-backend.sh <backend>` with `DPCPP_ROOT` and that
+`LD_LIBRARY_PATH` set.
 
 The tests find their settings themselves: the build (`sycl` or `native`) from
 whether the installed module links the SYCL runtime, the backend from
@@ -160,6 +165,44 @@ fdinfo found; `cpu` for a native build), the system from `/etc/os-release`,
 WSL2 from `/proc/version`. Measurements go to `sycl-test/results/local/` and
 CPU-FP64 results and performance baselines to `sycl-test/cache/local/`;
 `--results-dir` and `--cache-dir` move them.
+
+## Backend versions
+
+Every sycl run, in docker and under WSL, uses the one DPC++ toolchain named by
+`DPCPP_URL`, and that toolchain was built against specific GPU runtimes. A
+runtime that does not match fails only when the tests reach the GPU, so the
+versions below have to hold wherever the tests run:
+
+| Backend | The toolchain needs | Kernels compiled by | Docker images | WSL distro | Host / Windows |
+|---|---|---|---|---|---|
+| `cuda` | built with CUDA 13.5: `libcuda.so.1` and `libnvidia-ml.so.1` with the driver-API symbols it calls | the CUDA toolkit in `/usr/local/cuda` (PTX, JIT-compiled by the driver) | `CUDA_VERSION` 13.5.0 (ubuntu and rocky) | `cuda-toolkit-13-5` | NVIDIA driver whose `nvidia-smi` "CUDA Version" is 13.5 or newer |
+| `hip` | built with ROCm Core SDK 10.2.0 (HIP 7.17): `libamdhip64.so.7` with symbol versions up to `hip_6.2` and `libamd_comgr.so.3` up to `amd_comgr_2.0`, which every ROCm from 7.0 to 10.x provides | the same ROCm (device libraries, ahead of time) | `ROCM_VERSION` 7.2.4 (ROCm 10.2 has no `rocm/dev` image or el10 repository in the layout the images use) | ROCm 7.2.x with librocdxg | amdgpu kernel driver supporting ROCm 7.2 (Linux); Adrenalin 26.2.2 or newer (WSL) |
+| `level_zero` | nothing linked: the adapter is built into the SYCL runtime and loads `libze_loader.so.1` | Intel's compute-runtime (SPIR-V, JIT) | ubuntu: `ppa:kobuk-team/intel-graphics`; rocky: EPEL 10 | the same PPA | i915 or xe kernel driver (Linux); Intel Arc driver (WSL) |
+
+`images/common/check-backend.sh <backend>` checks this before every sycl
+build (`run-tests.sh` runs it, so in the images and under WSL alike) and stops
+with the reason:
+
+- `cuda`, `hip`: `ldd -r` on the toolchain's adapter must resolve every
+  library and symbol against the installed runtime. A missing library or a
+  driver/ROCm too old for a symbol the adapter calls is listed by name.
+- `cuda`: the CUDA version the driver supports (`nvidia-smi`) must be at least
+  the toolkit's (`nvcc --version`); PTX from a newer toolkit cannot be
+  JIT-compiled (`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`). With the pins above,
+  that is a driver supporting CUDA 13.5.
+- `level_zero`: the Level Zero loader and Intel's GPU driver
+  (`libze_intel_gpu.so.1`) must be installed.
+
+It cannot check the kernel side (amdgpu, i915/xe against the user-space
+runtime) or whether ROCm supports the GPU's architecture; `run-tests.sh`'s
+`sycl-ls` device check catches those afterwards.
+
+When the toolchain or a pin changes: give the new toolchain a new asset name
+and update `DPCPP_URL` in the six sycl images, keep `ROCM_VERSION` (and the
+WSL ROCm) at a release that ships the HIP adapter's `libamdhip64.so.<N>`, set
+both `CUDA_VERSION`s to the CUDA the toolchain was built with (WSL follows the
+ubuntu image), keep the test machines' drivers new enough for it, and update
+this table.
 
 ## Layout
 
@@ -171,13 +214,13 @@ CPU-FP64 results and performance baselines to `sycl-test/cache/local/`;
 - `images/<system>-<backend>/Dockerfile` holds the system packages and base
   image and sets `TEST_BACKEND` and `BUILD_KIND` (`native` or `sycl`). The
   rocky images use Rocky Linux 10. cuda build arg: `CUDA_VERSION` (default
-  12.9.2 on ubuntu, 13.4.3 on rocky, since NVIDIA's Rocky 10 images start at
-  CUDA 13.0). `rocky-level_zero` takes Intel's GPU stack from EPEL 10, as
+  13.5.0, the CUDA the toolchain is built with). `rocky-level_zero` takes Intel's GPU stack from EPEL 10, as
   Intel's repository has no RHEL 10 packages.
 - DPC++: every sycl image uses a self-built toolchain, a release asset of
   chrontax/DiSCaMB named by `DPCPP_URL` in its `ENV` (currently tag
   `toolchain-b76d4c4...`, the static-LLVM build for Ubuntu 24.04 with CUDA
-  13.5 and ROCm 10.2). Its cuda and hip adapters are separate libraries; the
+  13.5 and ROCm Core SDK 10.2.0). Its cuda and hip adapters are
+  separate libraries; the
   Level Zero and OpenCL adapters are built into the SYCL runtime. To change
   the toolchain, upload a new release asset (`*.tar.zst`, the toolchain under
   one top-level directory) and update `DPCPP_URL` in the six sycl images. The archive is not checksummed:
@@ -198,7 +241,11 @@ CPU-FP64 results and performance baselines to `sycl-test/cache/local/`;
 - `images/common/build-pydiscamb.sh <pyDiSCaMB dir> [build dir]` builds
   pyDiSCaMB with pip into the environment running it, according to
   `BUILD_KIND` (and for sycl `DPCPP_ROOT`, `SYCL_TARGETS`).
-- `images/common/run-tests.sh` is the container entrypoint. It builds pyDiSCaMB
+- `images/common/check-backend.sh <backend>` checks that the GPU runtime
+  installed (in the image, or in the WSL distro) matches the DPC++ toolchain,
+  see [Backend versions](#backend-versions).
+- `images/common/run-tests.sh` is the container entrypoint. For sycl it first
+  runs `check-backend.sh`, then builds pyDiSCaMB
   once with `build-pydiscamb.sh`, checks that it imports and (sycl) that the
   SYCL runtime sees a backend device, then runs pytest over `tests/` with
   `--results-dir` and `--cache-dir`, inside `env-exec`.
@@ -256,9 +303,10 @@ CPU-FP64 results and performance baselines to `sycl-test/cache/local/`;
 - FP64 is required. Consumer GPUs run it at a fraction of FP32 speed (NVIDIA
   GeForce 1/64, Radeon RX 1/16 to 1/32), and Arc A-series only emulates it, so
   speed comparisons mean most on data-centre or workstation GPUs.
-- `hip` is pinned to ROCm 7.2.4, because the self-built toolchain's HIP
-  adapter links `libamdhip64.so.7`. GPUs ROCm 7.2 does not support cannot be
-  tested.
+- `hip` is pinned to ROCm 7.2.4: the self-built toolchain is built with ROCm
+  Core SDK 10.2.0, but its HIP adapter only needs `libamdhip64.so.7`, which
+  7.2.4 provides, and the images' install routes have no 10.2. GPUs ROCm 7.2
+  does not support cannot be tested.
 - The self-built toolchain needs glibc 2.38 and GCC 13's libstdc++ at least
   (Ubuntu 24.04, Rocky Linux 10).
 - Docker tests run on Linux machines only; WSL2 runs natively and only on
@@ -270,10 +318,8 @@ CPU-FP64 results and performance baselines to `sycl-test/cache/local/`;
 - `level_zero` with the self-built toolchain has not been run on an Arc GPU
   yet: the images build and its Level Zero adapter loads, but no test machine
   has an Intel GPU.
-- `hip` on WSL2 is not adapted to the self-built toolchain yet: `test-wsl.sh`
-  still requires AMD's legacy WSL runtime for ROCm 6.4.4, whose
-  `libamdhip64.so.6` the toolchain's HIP adapter cannot load. AMD's current
-  WSL route (librocdxg) needs ROCm 7.1+.
+- `hip` on WSL2 (ROCm 7.2 with librocdxg) has not been run yet: no test
+  machine has a supported Radeon GPU.
 - WSL2 cannot hide a GPU: with an Intel iGPU and an Arc GPU both present, Level
   Zero sees both.
 - WSL2 has no GPU memory source for `hip` and `level_zero` (see `tools.py`);
