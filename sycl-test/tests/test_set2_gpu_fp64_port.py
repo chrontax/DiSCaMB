@@ -28,6 +28,8 @@ pytestmark = pytest.mark.sycl
 PORT_TOL = 1e-11  # max e(h) and r_g, spec step 2
 REPRO_TOL = 1e-13  # spec 4.1: two GPU-FP64 runs ~1e-13
 SUMSQ_K = 20
+# beyond the practical experimental limit e(h) is reported, not asserted (as in set 4)
+D_INFORMATIONAL = 50.0
 
 SELECTIONS = ((True, True, True), (True, False, False), (False, True, False), (False, False, True))
 SELECTION_NAMES = ("all", "site", "adp", "occ")
@@ -73,6 +75,7 @@ def compare(calc, source_dir, case) -> dict:
     xrs = model.xrs()
     denom = metrics.sum_f_squared(xrs, hkl, model.table)
     e = metrics.e_h(gpu["all.f"], ref["all.f"], denom)
+    e_report, d = _e_h_report(xrs, hkl, e)
     sumsq_g = {k: sumsq[f"s.{k}"] for k in ("site", "adp", "occ")}
     sumsq_g["adp_sizes"] = ref["all.adp_sizes"]
     out = {
@@ -86,9 +89,9 @@ def compare(calc, source_dir, case) -> dict:
             "atoms": int(xrs.scatterers().size()),
             "types": sorted(set(ref.info["types"])),
             "finite": metrics.all_finite(*gpu.arrays.values()),
-            "e_h": metrics.summary(e),
+            **e_report,
             "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
-            "worst": metrics.worst(hkl, e, d=1 / np.sqrt(np.array(xrs.unit_cell().d_star_sq(_mi(hkl))))),
+            "worst": metrics.worst(hkl, e, d=d),
             "gradients": {
                 name: metrics.gradient_report(
                     gpu.gradient(name),
@@ -109,6 +112,17 @@ def _mi(hkl):
     from cctbx.array_family import flex
 
     return flex.miller_index([tuple(map(int, h)) for h in hkl])
+
+
+def _e_h_report(xrs, hkl, e) -> tuple:
+    """e(h) of the reflections with d <= D_INFORMATIONAL ("e_h", asserted) and,
+    when there are any, of the rest (informational); and d of every reflection."""
+    d = 1 / np.sqrt(np.array(xrs.unit_cell().d_star_sq(_mi(hkl))))
+    beyond = d > D_INFORMATIONAL
+    out = {"e_h": metrics.summary(e[~beyond])}
+    if beyond.any():
+        out[f"e_h d>{D_INFORMATIONAL:g}A (informational)"] = metrics.summary(e[beyond])
+    return out, d
 
 
 @pytest.mark.parametrize("case", CASES, ids=case_id)
@@ -144,15 +158,16 @@ def test_g1_m2_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
     sumsq_g["adp_sizes"] = ref["all.adp_sizes"]
     denom = metrics.sum_f_squared(xrs, hkl, model.table)
     e = metrics.e_h(gpu["all.f"], ref["all.f"], denom)
+    e_report, d = _e_h_report(xrs, hkl, e)
     n2 = len(hkl) - len(sample)
     r = {
         "reflections": {"d_min_2": n2, "sample_0.4": len(sample)},
         "max_index": int(np.abs(hkl).max()),
-        "e_h": metrics.summary(e),
+        **e_report,
         "e_h_2A": metrics.summary(e[:n2]),
         "e_h_sample": metrics.summary(e[n2:]),
         "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
-        "worst": metrics.worst(hkl, e),
+        "worst": metrics.worst(hkl, e, d=d),
         "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all"), sumsq_g),
         "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s, "sumsq_k20": sumsq.wall_s},
     }
@@ -181,12 +196,13 @@ def test_g1_t5_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
     sumsq_g = {k: sumsq[f"s.{k}"] for k in ("site", "adp", "occ")}
     sumsq_g["adp_sizes"] = ref["all.adp_sizes"]
     e = metrics.e_h(gpu["all.f"], ref["all.f"], metrics.sum_f_squared(xrs, hkl, model.table))
+    e_report, d = _e_h_report(xrs, hkl, e)
     r = {
         "reflections": int(len(hkl)),
         "atoms": int(xrs.scatterers().size()),
-        "e_h": metrics.summary(e),
+        **e_report,
         "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
-        "worst": metrics.worst(hkl, e),
+        "worst": metrics.worst(hkl, e, d=d),
         "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all"), sumsq_g),
         "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s, "sumsq_k20": sumsq.wall_s},
     }
