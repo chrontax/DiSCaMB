@@ -73,9 +73,10 @@ windows_dedicated_gpu() {
 # what to install (when the GPU is there) and fails.
 
 # The CUDA toolkit is needed at build time: DPC++ compiles for nvptx64 against
-# /usr/local/cuda, which must be the CUDA version of the ubuntu-cuda image (the
-# one the toolchain is built with). The driver is the Windows one (libcuda,
-# nvidia-smi in /usr/lib/wsl/lib).
+# /usr/local/cuda, which must be at least the CUDA version of the ubuntu-cuda
+# image (the minimum the tests support). The driver is the Windows one
+# (libcuda, nvidia-smi in /usr/lib/wsl/lib); check-backend.sh checks that it
+# supports the toolkit's CUDA version.
 detect_cuda() {
     local want have
     want=$(sed -n 's/^ARG CUDA_VERSION=\([0-9]*\.[0-9]*\).*/\1/p' "$IMAGES_DIR/ubuntu-cuda/Dockerfile")
@@ -87,12 +88,12 @@ detect_cuda() {
     fi
     if [ "$DEBUG" = 1 ]; then nvidia-smi -L | sed 's/^/    /'; fi
     if [ ! -x /usr/local/cuda/bin/nvcc ]; then
-        warn "NVIDIA GPU found but no CUDA toolkit in /usr/local/cuda; install cuda-toolkit-${want/./-} (see README.md; never a Linux driver); skipping cuda"
+        warn "NVIDIA GPU found but no CUDA toolkit in /usr/local/cuda; install cuda-toolkit-${want/./-} or newer, up to the CUDA version nvidia-smi reports (see README.md; never a Linux driver); skipping cuda"
         return 1
     fi
     have=$(/usr/local/cuda/bin/nvcc --version | sed -n 's/.*release \([0-9]*\.[0-9]*\),.*/\1/p')
-    if [ "$have" != "$want" ]; then
-        warn "/usr/local/cuda is CUDA $have, the images and the DPC++ toolchain use CUDA $want; install cuda-toolkit-${want/./-} (see README.md) and point /usr/local/cuda at it; skipping cuda"
+    if [ "$(printf '%s\n' "$want" "$have" | sort -V | head -n1)" != "$want" ]; then
+        warn "/usr/local/cuda is CUDA $have, older than CUDA $want, the minimum the tests support; install cuda-toolkit-${want/./-} or newer, up to the CUDA version nvidia-smi reports (see README.md), and point /usr/local/cuda at it; skipping cuda"
         return 1
     fi
 }

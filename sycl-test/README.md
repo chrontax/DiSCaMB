@@ -72,7 +72,7 @@ NVIDIA Container Toolkit registered with docker, either as the `nvidia` runtime
 (`sudo nvidia-ctk runtime configure --runtime=docker`, restart docker) or as a
 CDI spec (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`). The
 script uses whichever is present; it does not use `--gpus all`, which fails on
-Docker 29 without a CDI spec. The NVIDIA driver must support CUDA 13.5 (see
+Docker 29 without a CDI spec. The NVIDIA driver must support CUDA 13.0 or newer (see
 [Backend versions](#backend-versions)). `hip` needs the amdgpu kernel driver (`/dev/kfd`
 and the dedicated GPUs' render nodes are passed to the container); `level_zero`
 needs the i915 or xe kernel driver (the Arc GPUs' render nodes are passed). The
@@ -115,7 +115,7 @@ WSL); the distro needs:
 | Backend | Ubuntu packages in the WSL distro |
 |---|---|
 | all | `build-essential git curl ca-certificates bzip2 tar zstd` |
-| `cuda` | CUDA 13.5 toolkit in `/usr/local/cuda`, the version of the images (`test-wsl.sh` reads it from `images/ubuntu-cuda/Dockerfile` and skips `cuda` on another version): the `cuda-toolkit-13-5` package. NVIDIA's `wsl-ubuntu` repository stops at 13.3, so take it from the `ubuntu2404` repository; install only that toolkit package there, never `cuda`, `cuda-13-5` or `cuda-drivers`, which bring a Linux driver ([CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html), option 2) |
+| `cuda` | A CUDA toolkit in `/usr/local/cuda` no older than the images' `CUDA_VERSION`, 13.0 (`test-wsl.sh` reads it from `images/ubuntu-cuda/Dockerfile` and skips `cuda` on an older toolkit), and no newer than the CUDA version the Windows driver supports (`nvidia-smi`; `check-backend.sh` stops the run otherwise, see [CUDA driver and toolkit](#cuda-driver-and-toolkit)): a `cuda-toolkit-13-<minor>` package, from NVIDIA's `wsl-ubuntu` repository (13.0 to 13.3) or, for a newer one, the `ubuntu2404` repository. Install only the toolkit package, never `cuda`, `cuda-13-<minor>` or `cuda-drivers`, which bring a Linux driver ([CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html), option 2); installing it points `/usr/local/cuda` at the new toolkit |
 | `hip` | ROCm 7.2.x (AMD's [ROCm on WSL](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/wsl/howto_wsl.html) route: the Windows Adrenalin driver 26.2.2 or newer, ROCm from AMD's Ubuntu repository, then the `rocdxg-roct` package from [librocdxg's releases](https://github.com/ROCm/librocdxg/releases)); the legacy ROCm 6.x WSL runtime (`hsa-runtime-rocr4wsl-amdgpu`) does not work, its `libamdhip64.so.6` is not what the toolchain links. `test-wsl.sh` sets `HSA_ENABLE_DXG_DETECTION=1`, which ROCm before 7.13 needs to use librocdxg |
 | `level_zero` | `libze1 libze-intel-gpu1 intel-opencl-icd` from `ppa:kobuk-team/intel-graphics`, as in the ubuntu image |
 
@@ -177,7 +177,7 @@ versions below have to hold wherever the tests run:
 
 | Backend | The toolchain needs | Kernels compiled by | Docker images | WSL distro | Host / Windows |
 |---|---|---|---|---|---|
-| `cuda` | built with CUDA 13.5: `libcuda.so.1` and `libnvidia-ml.so.1` with the driver-API symbols it calls | the CUDA toolkit in `/usr/local/cuda` (PTX, JIT-compiled by the driver) | `CUDA_VERSION` 13.5.0 (ubuntu and rocky) | `cuda-toolkit-13-5` | NVIDIA driver whose `nvidia-smi` "CUDA Version" is 13.5 or newer |
+| `cuda` | built with CUDA 13.5: `libcuda.so.1` and `libnvidia-ml.so.1` with the driver-API symbols it calls (the 13.0 driver API is enough) | the CUDA toolkit in `/usr/local/cuda` (PTX, JIT-compiled by the driver) | `CUDA_VERSION` 13.0.1 (ubuntu and rocky), the minimum | `cuda-toolkit-13-0` or newer, up to the driver's CUDA version | NVIDIA driver whose `nvidia-smi` "CUDA Version" is at least the toolkit's: 13.0 or newer (driver 580+) |
 | `hip` | built with ROCm Core SDK 10.2.0 (HIP 7.17): `libamdhip64.so.7` with symbol versions up to `hip_6.2` and `libamd_comgr.so.3` up to `amd_comgr_2.0`, which every ROCm from 7.0 to 10.x provides | the same ROCm (device libraries, ahead of time) | `ROCM_VERSION` 7.2.4 (ROCm 10.2 has no `rocm/dev` image or el10 repository in the layout the images use) | ROCm 7.2.x with librocdxg | amdgpu kernel driver supporting ROCm 7.2 (Linux); Adrenalin 26.2.2 or newer (WSL) |
 | `level_zero` | nothing linked: the adapter is built into the SYCL runtime and loads `libze_loader.so.1` | Intel's compute-runtime (SPIR-V, JIT) | ubuntu: `ppa:kobuk-team/intel-graphics`; rocky: EPEL 10 | the same PPA | i915 or xe kernel driver (Linux); Intel Arc driver (WSL) |
 
@@ -191,7 +191,8 @@ with the reason:
 - `cuda`: the CUDA version the driver supports (`nvidia-smi`) must be at least
   the toolkit's (`nvcc --version`); PTX from a newer toolkit cannot be
   JIT-compiled (`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`). With the pins above,
-  that is a driver supporting CUDA 13.5.
+  that is a driver supporting CUDA 13.0 in docker; under WSL, one supporting
+  the toolkit installed in the distro.
 - `level_zero`: the Level Zero loader and Intel's GPU driver
   (`libze_intel_gpu.so.1`) must be installed.
 
@@ -199,12 +200,28 @@ It cannot check the kernel side (amdgpu, i915/xe against the user-space
 runtime) or whether ROCm supports the GPU's architecture; `run-tests.sh`'s
 `sycl-ls` device check catches those afterwards.
 
+### CUDA driver and toolkit
+
+- The driver comes from the host; under WSL2 it is the Windows driver
+  (libraries in `/usr/lib/wsl/lib`, never install a Linux driver there).
+  `nvidia-smi`'s "CUDA Version" ("CUDA UMD Version") is the newest CUDA it
+  supports; only a driver update raises it.
+- The toolkit (`/usr/local/cuda`) is installed separately and is needed only
+  to compile.
+- The kernels are PTX, JIT-compiled by the driver, so the toolkit must be no
+  newer than the driver's CUDA version, else `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`
+  ([CUDA Compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/index.html)).
+  The images therefore pin the minimum, 13.0, and run on any driver supporting
+  CUDA 13.0 or newer; under WSL any toolkit from 13.0 up to the driver's CUDA
+  version works.
+
 When the toolchain or a pin changes: give the new toolchain a new asset name
 and update `DPCPP_URL` in the six sycl images, keep `ROCM_VERSION` (and the
 WSL ROCm) at a release that ships the HIP adapter's `libamdhip64.so.<N>`, set
-both `CUDA_VERSION`s to the CUDA the toolchain was built with (WSL follows the
-ubuntu image), keep the test machines' drivers new enough for it, and update
-this table.
+both `CUDA_VERSION`s to the oldest CUDA the tests support (WSL takes it as the
+minimum toolkit from the ubuntu image), which must provide every driver-API
+symbol the toolchain's CUDA adapter calls, keep the test machines' drivers
+new enough for it, and update this table.
 
 ## Layout
 
@@ -216,7 +233,8 @@ this table.
 - `images/<system>-<backend>/Dockerfile` holds the system packages and base
   image and sets `TEST_BACKEND` and `BUILD_KIND` (`native` or `sycl`). The
   rocky images use Rocky Linux 10. cuda build arg: `CUDA_VERSION` (default
-  13.5.0, the CUDA the toolchain is built with). `rocky-level_zero` takes Intel's GPU stack from EPEL 10, as
+  13.0.1, the minimum CUDA the tests support; the toolchain is built with
+  13.5). `rocky-level_zero` takes Intel's GPU stack from EPEL 10, as
   Intel's repository has no RHEL 10 packages.
 - DPC++: every sycl image uses a self-built toolchain, a release asset of
   chrontax/DiSCaMB named by `DPCPP_URL` in its `ENV` (currently tag

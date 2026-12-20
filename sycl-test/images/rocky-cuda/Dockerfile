@@ -1,8 +1,10 @@
 # Rocky Linux + CUDA test image. Build context: sycl-test/images/
 # NVIDIA publishes Rocky Linux 10 images only for CUDA 13.x.
 # DPC++ is the self-built toolchain from the chrontax/DiSCaMB release below,
-# built with CUDA 13.5; the kernels are compiled with the same CUDA version.
-ARG CUDA_VERSION=13.5.0
+# built with CUDA 13.5. The kernels are compiled to PTX with CUDA_VERSION, the
+# minimum CUDA the tests support: the host driver must support at least it
+# (see "Backend versions" in sycl-test/README.md).
+ARG CUDA_VERSION=13.0.1
 FROM nvidia/cuda:${CUDA_VERSION}-devel-rockylinux10
 
 ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
