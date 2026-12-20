@@ -1,6 +1,6 @@
 """Set 2 = step 2 of the test plan: the current GPU-FP64 port (G1-G6).
 
-G1  GPU-FP64 vs CPU-FP64, F and gradients, full set and subsets, M1-M3;
+G1  GPU-FP64 vs CPU-FP64, F and gradients, full set and subsets, M1, M3-M5;
     F and all gradients on T5 (6IPU, P2_1 2_1 2_1, 2 A)
 G2  repeated calls give the same result
 G3  derivatives that were not requested are zero
@@ -20,6 +20,7 @@ import pytest
 import metrics
 import models
 import structures
+from models import build_case
 from sf import CPU_FP64, GPU_FP64, Model, random_dtarget
 
 pytestmark = pytest.mark.sycl
@@ -31,26 +32,16 @@ SUMSQ_K = 20
 SELECTIONS = ((True, True, True), (True, False, False), (False, True, False), (False, False, True))
 SELECTION_NAMES = ("all", "site", "adp", "occ")
 
-M1_CASES = [("M1", bank, table) for bank in ("matts", "empty") for table in ("xray", "electron")]
+PDB_CASES = [(kind, bank, table) for kind in ("M1", "M4", "M5") for bank in ("matts", "empty")
+             for table in ("xray", "electron")]
 M3_CASES = [("M3-tyr", sg, table) for sg in models.M3_TYROSINE_GROUPS for table in ("xray", "electron")] + [
     ("M3-rnd", sg, table) for sg in models.M3_RANDOM_GROUPS for table in ("xray", "electron")
 ]
-CASES = M1_CASES + M3_CASES
+CASES = PDB_CASES + M3_CASES
 
 
 def case_id(case) -> str:
     return "-".join(part.replace(" ", "").replace(":", "") for part in case)
-
-
-def build_case(case, source_dir):
-    kind, a, table = case
-    if kind == "M1":
-        model = models.m1(source_dir, table, bank=a)
-        xrs = model.xrs()
-        anomalous = any(sc.fdp for sc in xrs.scatterers())
-        return model, structures.miller_indices(xrs, models.M1_D_MIN, anomalous_flag=anomalous)
-    model = models.m3_tyrosine(a, table) if kind == "M3-tyr" else models.m3_random(a, table)
-    return model, structures.miller_indices(model.xrs(), models.M3_D_MIN)
 
 
 def _ops():
@@ -206,7 +197,8 @@ def test_g1_t5_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
         assert entry["r_g"] <= PORT_TOL, (group, entry)
 
 
-REGRESSION_CASES = [("M1", "matts", "xray"), ("M3-tyr", "F 2 3", "xray"), ("M3-rnd", "R 3 :H", "electron")]
+REGRESSION_CASES = [("M1", "matts", "xray"), ("M4", "matts", "xray"), ("M5", "matts", "xray"),
+                    ("M3-tyr", "F 2 3", "xray"), ("M3-rnd", "R 3 :H", "electron")]
 
 
 @pytest.mark.parametrize("case", REGRESSION_CASES, ids=case_id)
@@ -277,7 +269,8 @@ def test_g4_dtarget_convention(calc, source_dir, sycl_warmup, case, report):
     assert conj > 1e-3, "conjugated dT/dF gives the same gradient: test is not discriminating"
 
 
-ADP_CASES = [("M1", "matts", "xray"), ("M1", "empty", "xray")] + [
+# M4 (6G1T as deposited) has no anisotropic atoms
+ADP_CASES = [(kind, bank, "xray") for kind in ("M1", "M5") for bank in ("matts", "empty")] + [
     ("M3-tyr", sg, "xray") for sg in models.M3_TYROSINE_GROUPS
 ]
 
@@ -294,7 +287,8 @@ def test_g5_adp_derivatives_match_cpu(calc, source_dir, sycl_warmup, case, repor
             assert entry["r_g"] <= PORT_TOL, (name, group, entry)
 
 
-@pytest.mark.parametrize("case", [("M1", "matts", "xray"), ("M3-tyr", "F 2 3", "electron")], ids=case_id)
+@pytest.mark.parametrize("case", [("M1", "matts", "xray"), ("M4", "matts", "xray"), ("M5", "matts", "xray"),
+                                  ("M3-tyr", "F 2 3", "electron")], ids=case_id)
 def test_g6_two_gpu_runs_agree(calc, source_dir, sycl_warmup, case, report):
     model, hkl = build_case(case, source_dir)
     dtarget = random_dtarget(len(hkl), models.SEED)

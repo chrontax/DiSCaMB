@@ -263,7 +263,7 @@ this table.
   `source_dir`, `cache_dir`, and the `sycl` and `veryslow` markers.
 - `tests/sf.py` runs `tests/workloads/sf_worker.py` (F, target gradients,
   timings) and caches CPU-FP64 results; `tests/structures.py`
-  and `tests/models.py` build the test-plan structures (T0, T1, T4, T7, M1-M3,
+  and `tests/models.py` build the test-plan structures (T0, T1, T4, T7, M1-M5,
   tyrosine in the 11 space groups, single-atom probes, dispersed tyrosines),
   `tests/metrics.py` holds e(h), r_g and delta'. Set 6 profiles with Nsight
   Systems (`nsys`, in the cuda images) and Nsight Compute (`ncu`, needs

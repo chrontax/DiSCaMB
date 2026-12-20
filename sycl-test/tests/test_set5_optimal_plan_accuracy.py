@@ -37,6 +37,10 @@ CASE_M1 = ("M1", "matts", "xray")
 CASE_M1_ED = ("M1", "matts", "electron")
 CASE_M3_TYR = ("M3-tyr", "F 2 3", "xray")
 CASE_M3_RND = ("M3-rnd", "F 2 3", "xray")
+CASE_M4 = ("M4", "matts", "xray")
+CASE_M4_ED = ("M4", "matts", "electron")
+CASE_M5 = ("M5", "matts", "xray")
+CASE_M5_ED = ("M5", "matts", "electron")
 
 
 def _case_id(case) -> str:
@@ -87,7 +91,8 @@ class MlTarget:
                 "alpha": np.array(alpha.data()), "beta": np.array(beta.data()), "target": self.fmodel.target_w()}
 
 
-@pytest.mark.parametrize("case", (CASE_M1, CASE_M1_ED, CASE_M3_TYR), ids=_case_id)
+@pytest.mark.parametrize("case", (CASE_M1, CASE_M1_ED, CASE_M3_TYR, CASE_M4, CASE_M4_ED, CASE_M5, CASE_M5_ED),
+                         ids=_case_id)
 def test_o5_ml_gradient_and_parameters(calc, source_dir, sycl_warmup, case, report):
     p = pipeline(calc, source_dir, case, GPU_MIX)
     ml = MlTarget(p)
@@ -133,7 +138,7 @@ def _shift_report(cand, ref, p):
     return rep
 
 
-@pytest.mark.parametrize("case", (CASE_M1, CASE_M3_TYR), ids=_case_id)
+@pytest.mark.parametrize("case", (CASE_M1, CASE_M3_TYR, CASE_M4, CASE_M5), ids=_case_id)
 def test_o6_realistic_gradient(calc, source_dir, sycl_warmup, case, report):
     """Near the minimum, each variant takes dT/dF_calc from its own F: the LS
     target and the mmtbx ML target. Reported, no threshold (spec 9, O6)."""
@@ -237,7 +242,7 @@ def _components(atoms, sizes) -> dict:
     }
 
 
-@pytest.mark.parametrize("case", (CASE_M1, CASE_M3_RND), ids=_case_id)
+@pytest.mark.parametrize("case", (CASE_M1, CASE_M3_RND, CASE_M4, CASE_M5), ids=_case_id)
 def test_o8_gradient_statistics_per_group(calc, source_dir, sycl_warmup, case, report):
     """Reported (spec 9, O8): r_g far from the minimum, delta' in both states
     and dx = dg / H_ii near the minimum, per group of atoms and parameter type."""
@@ -269,7 +274,13 @@ def test_o8_gradient_statistics_per_group(calc, source_dir, sycl_warmup, case, r
         out[group] = entry
     report({"u": U_CRITERIA, "groups": out})
     assert metrics.all_finite(*p["cand0"].arrays.values(), *p["cand1"].arrays.values())
-    expected = {"element:H", "element:C/N/O", "b:B<2", "b:B>50"} if case[0] == "M1" else {"special", "element:heavy"}
+    # M1 has the extended B range; M4 and M5 keep their deposited B (13-104
+    # and 5-100 A^2), which has diffuse atoms but no sharp ones
+    expected = {
+        "M1": {"element:H", "element:C/N/O", "b:B<2", "b:B>50"},
+        "M4": {"element:H", "element:C/N/O", "element:S/P", "b:B>50"},
+        "M5": {"element:H", "element:C/N/O", "element:S/P", "b:B>50"},
+    }.get(case[0], {"special", "element:heavy"})
     assert expected <= set(out), sorted(out)
 
 
@@ -285,6 +296,7 @@ def _centric_deviation(xrs, hkl, f, denom):
     return dev[centric]
 
 
+# not M4 and M5: at about 2 A they have fewer than 20 x RES_BIN_MIN reflections
 @pytest.mark.parametrize("case", (CASE_M1, CASE_M1_ED), ids=_case_id)
 def test_full_binning(calc, source_dir, sycl_warmup, results_dir, request, case, report):
     """Spec 8: e(h) of GPU-MIX far from the minimum in 20-50 resolution bins

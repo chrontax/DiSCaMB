@@ -58,6 +58,12 @@ CASES = [
     ("M3-tyr", "F 2 3", "xray"),
     ("M3-tyr", "F 2 3", "electron"),
     ("M3-rnd", "F 2 3", "xray"),
+    ("M4", "matts", "xray"),
+    ("M4", "matts", "electron"),
+    ("M4", "empty", "xray"),
+    ("M5", "matts", "xray"),
+    ("M5", "matts", "electron"),
+    ("M5", "empty", "xray"),
 ]
 
 
@@ -75,21 +81,6 @@ PARAMS = [
     pytest.param(case, cand, id=f"{case_id(case)}-{cand.name}", marks=pytest.mark.veryslow)
     for case in SLOW_CASES for cand in CANDIDATES
 ]
-
-
-def _start(case, source_dir):
-    kind, a, table = case
-    if kind == "M2":
-        model = models.m2(source_dir, table)
-        hkl = np.concatenate([structures.miller_indices(model.xrs(), models.M2_D_MIN), models.m2_sample_hkl(model)])
-        return model, hkl.astype(np.int32)
-    if kind == "M1":
-        model = models.m1(source_dir, table, bank=a)
-        xrs = model.xrs()
-        anomalous = any(sc.fdp for sc in xrs.scatterers())
-        return model, structures.miller_indices(xrs, models.M1_D_MIN, anomalous_flag=anomalous)
-    model = models.m3_tyrosine(a, table) if kind == "M3-tyr" else models.m3_random(a, table)
-    return model, structures.miller_indices(model.xrs(), models.M3_D_MIN)
 
 
 def _axial_absences(xrs, d_min):
@@ -118,7 +109,7 @@ def pipeline(calc, source_dir, case, candidate) -> dict:
     key = (case, candidate.name)
     if key in _pipelines:
         return _pipelines[key]
-    model, hkl = _start(case, source_dir)
+    model, hkl = models.build_case(case, source_dir)
     xrs = model.xrs()
     refl = metrics.Reflections(xrs, hkl)
     dt_far = random_dtarget(len(hkl), models.SEED)
@@ -151,7 +142,7 @@ def pipeline(calc, source_dir, case, candidate) -> dict:
         {"gn": gauss_newton}, cache=True,
     )
 
-    absences = _axial_absences(xrs, models.M1_D_MIN if case[0] == "M1" else models.M3_D_MIN)
+    absences = _axial_absences(xrs, models.D_MIN[case[0]])
     absent = None
     if len(absences):
         absent = {

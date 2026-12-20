@@ -89,17 +89,15 @@ def test_o1_friedel_consistency(calc, sycl_warmup, name, variant, report):
     assert dev.max() <= FRIEDEL_TOL
 
 
-@pytest.mark.parametrize("case", ("M1-xray", "M3-tyr-F23-electron"))
+@pytest.mark.parametrize("case", ("M1-xray", "M4-xray", "M5-xray", "M3-tyr-F23-electron"))
 def test_o2_gpu_mix_reproducible(calc, source_dir, sycl_warmup, case, report):
     """Two GPU-MIX runs: their spread must be well below the GPU-MIX vs
     CPU-FP64 difference (F has no atomics; gradients sum FP64 atomics in a
     run-dependent order)."""
-    if case == "M1-xray":
-        model = models.m1(source_dir, "xray")
-        hkl = structures.miller_indices(model.xrs(), models.M1_D_MIN, anomalous_flag=True)
+    if case == "M3-tyr-F23-electron":
+        model, hkl = models.build_case(("M3-tyr", "F 2 3", "electron"), source_dir)
     else:
-        model = models.m3_tyrosine("F 2 3", "electron")
-        hkl = structures.miller_indices(model.xrs(), models.M3_D_MIN)
+        model, hkl = models.build_case((case.split("-")[0], "matts", "xray"), source_dir)
     dt = random_dtarget(len(hkl), models.SEED)
     ops = [{"op": "gradients", "name": "g", "dtarget": "dt"}]
     ref = calc.run(CPU_FP64, model, hkl, ops, {"dt": dt})
