@@ -222,10 +222,13 @@ def test_md_delta_prime(calc, source_dir, sycl_warmup, case, candidate, report):
 def test_me_e_h_in_bins(calc, source_dir, sycl_warmup, case, candidate, report):
     p = pipeline(calc, source_dir, case, candidate)
     e = metrics.e_h(p["cand0"]["far.f"], p["ref0"]["far.f"], p["denom"])
+    # the criteria hold for d <= 50 A; beyond the practical experimental limit
+    # e(h) is reported only, and left out of every asserted group
     groups = _bins(p)
-    stats = _e_check(e, {k: v for k, v in groups.items() if k != "d>50A"})
-    if "d>50A" in groups:
-        stats["d>50A (informational)"] = metrics.summary(e[groups["d>50A"]])
+    beyond = groups.pop("d>50A", np.zeros(len(e), dtype=bool))
+    stats = _e_check(e[~beyond], {k: v[~beyond] for k, v in groups.items()})
+    if beyond.any():
+        stats["d>50A (informational)"] = metrics.summary(e[beyond])
     report({"tolerance": E_TOL, "e_h": stats})
     for name, s in stats.items():
         if "informational" in name:
