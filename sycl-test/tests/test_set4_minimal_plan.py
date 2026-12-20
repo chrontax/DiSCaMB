@@ -98,7 +98,7 @@ def _axial_absences(xrs, d_min):
     hkl = np.array(hkl, dtype=np.int32)
     refl = metrics.Reflections(xrs, hkl)
     keep = refl.absent & (refl.d >= d_min)
-    return hkl[keep]
+    return hkl[keep], refl.d[keep]
 
 
 _pipelines: dict = {}
@@ -142,11 +142,12 @@ def pipeline(calc, source_dir, case, candidate) -> dict:
         {"gn": gauss_newton}, cache=True,
     )
 
-    absences = _axial_absences(xrs, models.D_MIN[case[0]])
+    absences, absences_d = _axial_absences(xrs, models.D_MIN[case[0]])
     absent = None
     if len(absences):
         absent = {
             "hkl": absences,
+            "d": absences_d,
             "ref": calc.run(CPU_FP64, model, absences, [{"op": "f_calc", "name": "f"}])["f.f"],
             "cand": calc.run(candidate, model, absences, [{"op": "f_calc", "name": "f"}])["f.f"],
             "denom": metrics.sum_f_squared(xrs, absences, model.table),
@@ -159,6 +160,8 @@ def pipeline(calc, source_dir, case, candidate) -> dict:
         "near_xrs": near_xrs,
         "hkl": hkl,
         "refl": refl,
+        # the per-reflection criteria hold for d <= metrics.PRACTICAL_D_MAX
+        "within": ~refl.beyond_limit,
         "data": data,
         "denom": metrics.sum_f_squared(xrs, hkl, model.table),
         "ref0": ref0,
@@ -178,10 +181,17 @@ def pipeline(calc, source_dir, case, candidate) -> dict:
 def _bins(p) -> dict:
     refl = p["refl"]
     groups = {f"res{b:02d}": refl.resolution_bin == b for b in range(refl.n_bins)}
-    groups.update({k: v for k, v in refl.special_bins().items() if v.any()})
+    groups.update({k: v for k, v in refl.special_bins().items() if v.any() and k != "d>50A"})
     groups["centric"] = refl.centric
     groups["acentric"] = ~refl.centric
     return groups
+
+
+def _informational(p, summarise) -> dict:
+    """``summarise(mask)`` of the reflections beyond the practical experimental
+    limit (d > 50 A), reported only; empty when there are none."""
+    beyond = ~p["within"]
+    return {"d>50A (informational)": summarise(beyond)} if beyond.any() else {}
 
 
 def _e_check(e, groups) -> dict:
@@ -222,13 +232,9 @@ def test_md_delta_prime(calc, source_dir, sycl_warmup, case, candidate, report):
 def test_me_e_h_in_bins(calc, source_dir, sycl_warmup, case, candidate, report):
     p = pipeline(calc, source_dir, case, candidate)
     e = metrics.e_h(p["cand0"]["far.f"], p["ref0"]["far.f"], p["denom"])
-    # the criteria hold for d <= 50 A; beyond the practical experimental limit
-    # e(h) is reported only, and left out of every asserted group
-    groups = _bins(p)
-    beyond = groups.pop("d>50A", np.zeros(len(e), dtype=bool))
-    stats = _e_check(e[~beyond], {k: v[~beyond] for k, v in groups.items()})
-    if beyond.any():
-        stats["d>50A (informational)"] = metrics.summary(e[beyond])
+    w = p["within"]
+    stats = _e_check(e[w], {k: v[w] for k, v in _bins(p).items()})
+    stats.update(_informational(p, lambda s: metrics.summary(e[s])))
     report({"tolerance": E_TOL, "e_h": stats})
     for name, s in stats.items():
         if "informational" in name:
@@ -239,22 +245,24 @@ def test_me_e_h_in_bins(calc, source_dir, sycl_warmup, case, candidate, report):
 
 @pytest.mark.parametrize("case,candidate", PARAMS)
 def test_mf_worst_reflections_not_in_one_class(calc, source_dir, sycl_warmup, case, candidate, report):
-    """The 20 largest e(h) must not concentrate in a reflection class (spec 8):
-    a class holding >= 75% of them while < 25% of all reflections fails."""
+    """The 20 largest e(h) with d <= 50 A must not concentrate in a reflection
+    class (spec 8): a class holding >= 75% of them while < 25% of all
+    reflections fails."""
     p = pipeline(calc, source_dir, case, candidate)
-    refl = p["refl"]
+    refl, w = p["refl"], p["within"]
     f = p["ref0"]["far.f"]
-    e = metrics.e_h(p["cand0"]["far.f"], f, p["denom"])
+    e = metrics.e_h(p["cand0"]["far.f"][w], f[w], p["denom"][w])
+    centric, epsilon = refl.centric[w], refl.epsilon[w]
     worst = np.argsort(e)[::-1][:20]
     classes = {
-        "centric": refl.centric,
-        "acentric": ~refl.centric,
-        "epsilon>1": refl.epsilon > 1,
-        "epsilon=1": refl.epsilon == 1,
+        "centric": centric,
+        "acentric": ~centric,
+        "epsilon>1": epsilon > 1,
+        "epsilon=1": epsilon == 1,
     }
     shares = {k: {"worst": float(v[worst].mean()), "all": float(v.mean())} for k, v in classes.items()}
     rows = metrics.worst(
-        p["hkl"], e, d=refl.d, centric=refl.centric, epsilon=refl.epsilon, E=refl.normalized_e(f)
+        p["hkl"][w], e, d=refl.d[w], centric=centric, epsilon=epsilon, E=refl.normalized_e(f)[w]
     )
     rms = float(np.sqrt(np.mean(e**2)))
     report({"shares": shares, "max_over_rms": float(e.max() / rms) if rms else None,
@@ -270,8 +278,14 @@ def test_mg_systematic_absences(calc, source_dir, sycl_warmup, case, candidate, 
     if a is None:
         pytest.skip("no systematic absences in this space group")
     e = np.abs(a["cand"]) / np.sqrt(a["denom"])
-    report({"tolerance": ABSENCE_TOL, "absences": len(e), "max_e_h": float(e.max())})
-    assert e.max() <= ABSENCE_TOL
+    w = a["d"] <= metrics.PRACTICAL_D_MAX
+    r = {"tolerance": ABSENCE_TOL, "absences": int(w.sum()), "max_e_h": float(e[w].max()) if w.any() else None}
+    if not w.all():
+        r["d>50A (informational)"] = {"absences": int((~w).sum()), "max_e_h": float(e[~w].max())}
+    report(r)
+    if not w.any():
+        pytest.skip("no systematic absences with d <= 50 A")
+    assert e[w].max() <= ABSENCE_TOL
 
 
 def _block_inverse(block: np.ndarray) -> np.ndarray:
@@ -430,21 +444,26 @@ def test_mk_e_sigma(calc, source_dir, sycl_warmup, case, candidate, report):
     information, e_sigma with the floor on the Wilson scale sqrt(eps sum f^2)
     instead of the bin mean."""
     p = pipeline(calc, source_dir, case, candidate)
-    refl, data = p["refl"], p["data"]
+    refl, data, w = p["refl"], p["data"], p["within"]
     f_ref, f_cand = p["ref0"]["far.f"], p["cand0"]["far.f"]
+    e_sigma_all = np.abs(np.abs(f_cand) - np.abs(f_ref)) / data["sigma_exp"]
+    beyond = _informational(p, lambda s: _distribution(e_sigma_all[s]))
+    # from here on the reflections with d <= 50 A; bin means use every reflection
+    bin_mean = refl.mean_amplitude_per_bin(f_ref)[w]
+    f_ref, f_cand, denom = f_ref[w], f_cand[w], p["denom"][w]
+    sigma_exp, centric = data["sigma_exp"][w], refl.centric[w]
     amp = np.abs(f_ref)
     diff = np.abs(np.abs(f_cand) - amp)
-    e_sigma = diff / data["sigma_exp"]
-    e_sigma_data = diff / data["sigma"]
-    bin_mean = refl.mean_amplitude_per_bin(f_ref)
+    e_sigma = diff / sigma_exp
+    e_sigma_data = diff / data["sigma"][w]
     floor = np.maximum(amp, 0.1 * bin_mean)
     floored = amp < 0.1 * bin_mean
-    amplification = np.sqrt(p["denom"]) / data["sigma_exp"]
-    wilson_floor = np.maximum(amp, 0.1 * np.sqrt(refl.epsilon * p["denom"]))
-    e_sigma_wilson = diff / (data["sigma_exp"] * wilson_floor / floor)
+    amplification = np.sqrt(denom) / sigma_exp
+    wilson_floor = np.maximum(amp, 0.1 * np.sqrt(refl.epsilon[w] * denom))
+    e_sigma_wilson = diff / (sigma_exp * wilson_floor / floor)
     rms = float(np.sqrt(np.mean(e_sigma**2)))
-    classes = {"floored": floored, "unfloored": ~floored, "centric": refl.centric, "acentric": ~refl.centric}
-    bins = {name: sel for name, sel in _bins(p).items() if name not in ("centric", "acentric")}
+    classes = {"floored": floored, "unfloored": ~floored, "centric": centric, "acentric": ~centric}
+    bins = {name: sel[w] for name, sel in _bins(p).items() if name not in ("centric", "acentric")}
     r = {
         "rms": rms,
         "max": float(e_sigma.max()),
@@ -454,9 +473,10 @@ def test_mk_e_sigma(calc, source_dir, sycl_warmup, case, candidate, report):
         "by_bin": {name: _distribution(e_sigma[sel]) for name, sel in bins.items() if sel.any()},
         "amplification_k": {name: metrics.summary(amplification[sel]) for name, sel in classes.items()
                             if name in ("floored", "unfloored") and sel.any()},
-        "worst": metrics.worst(p["hkl"], e_sigma, d=refl.d, f_abs=amp, f_over_bin_mean=amp / bin_mean,
-                               floored=floored, centric=refl.centric, k=amplification,
-                               e_h=metrics.e_h(f_cand, f_ref, p["denom"])),
+        "worst": metrics.worst(p["hkl"][w], e_sigma, d=refl.d[w], f_abs=amp, f_over_bin_mean=amp / bin_mean,
+                               floored=floored, centric=centric, k=amplification,
+                               e_h=metrics.e_h(f_cand, f_ref, denom)),
+        **beyond,
         "wilson_floor (informational)": _distribution(e_sigma_wilson),
         "synthetic_sigma (informational)": {"rms": float(np.sqrt(np.mean(e_sigma_data**2))),
                                             "max": float(e_sigma_data.max())},
@@ -468,8 +488,10 @@ def test_mk_e_sigma(calc, source_dir, sycl_warmup, case, candidate, report):
 @pytest.mark.parametrize("case,candidate", PARAMS)
 def test_ml_relative_l2(calc, source_dir, sycl_warmup, case, candidate, report):
     p = pipeline(calc, source_dir, case, candidate)
-    value = metrics.rel_l2(p["cand0"]["far.f"], p["ref0"]["far.f"])
-    report({"tolerance": REL_L2_TOL, "rel_l2": value})
+    f_cand, f_ref, w = p["cand0"]["far.f"], p["ref0"]["far.f"], p["within"]
+    value = metrics.rel_l2(f_cand[w], f_ref[w])
+    report({"tolerance": REL_L2_TOL, "rel_l2": value,
+            **_informational(p, lambda s: metrics.rel_l2(f_cand[s], f_ref[s]))})
     assert value <= REL_L2_TOL
 
 
@@ -493,9 +515,10 @@ def test_mm_iam_taam_ratio(calc, source_dir, sycl_warmup, case, candidate, repor
     ref, cand = p["ref0"]["far.f"], p["cand0"]["far.f"]
     iam = _iam_f(p["xrs"], p["hkl"], p["model"].table)
     e_norm = refl.normalized_e(ref)
-    groups = {f"res{b:02d}": refl.resolution_bin == b for b in range(refl.n_bins)}
+    w = p["within"]
+    groups = {f"res{b:02d}": (refl.resolution_bin == b) & w for b in range(refl.n_bins)}
     for lo, hi in zip(metrics.E_BINS[:-1], metrics.E_BINS[1:]):
-        groups[f"E{lo}-{hi}"] = (e_norm >= lo) & (e_norm < hi)
+        groups[f"E{lo}-{hi}"] = (e_norm >= lo) & (e_norm < hi) & w
     ratios = {}
     for name, sel in groups.items():
         if sel.sum() < 10:

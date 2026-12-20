@@ -28,8 +28,6 @@ pytestmark = pytest.mark.sycl
 PORT_TOL = 1e-11  # max e(h) and r_g, spec step 2
 REPRO_TOL = 1e-13  # spec 4.1: two GPU-FP64 runs ~1e-13
 SUMSQ_K = 20
-# beyond the practical experimental limit e(h) is reported, not asserted (as in set 4)
-D_INFORMATIONAL = 50.0
 
 SELECTIONS = ((True, True, True), (True, False, False), (False, True, False), (False, False, True))
 SELECTION_NAMES = ("all", "site", "adp", "occ")
@@ -115,13 +113,14 @@ def _mi(hkl):
 
 
 def _e_h_report(xrs, hkl, e) -> tuple:
-    """e(h) of the reflections with d <= D_INFORMATIONAL ("e_h", asserted) and,
-    when there are any, of the rest (informational); and d of every reflection."""
+    """e(h) of the reflections with d <= metrics.PRACTICAL_D_MAX ("e_h",
+    asserted) and, when there are any, of the rest (informational, as in
+    set 4); and d of every reflection."""
     d = 1 / np.sqrt(np.array(xrs.unit_cell().d_star_sq(_mi(hkl))))
-    beyond = d > D_INFORMATIONAL
+    beyond = d > metrics.PRACTICAL_D_MAX
     out = {"e_h": metrics.summary(e[~beyond])}
     if beyond.any():
-        out[f"e_h d>{D_INFORMATIONAL:g}A (informational)"] = metrics.summary(e[beyond])
+        out[f"e_h d>{metrics.PRACTICAL_D_MAX:g}A (informational)"] = metrics.summary(e[beyond])
     return out, d
 
 

@@ -11,6 +11,9 @@ U_FP32 = 2.0**-24
 
 GRADIENT_GROUPS = ("site", "u_iso", "u_aniso", "occ")
 CONSTRAINED = 1e-9
+# practical experimental limit (A): the per-reflection criteria hold for
+# d <= PRACTICAL_D_MAX, beyond it results are reported only
+PRACTICAL_D_MAX = 50.0
 
 
 def sum_f_squared(xrs, hkl: np.ndarray, table: str, grid_points: int = 4096) -> np.ndarray:
@@ -207,6 +210,7 @@ class Reflections:
         self.centric = np.array(ms.centric_flags().data(), dtype=bool)
         self.epsilon = np.array(ms.epsilons().data(), dtype=int)
         self.absent = np.array(ms.sys_absent_flags().data(), dtype=bool)
+        self.beyond_limit = self.d > PRACTICAL_D_MAX
         d_star_cubed = self.d**-3.0
         order = np.argsort(d_star_cubed)
         n_bins = max(1, min(n_bins, len(order) // 50))
@@ -217,8 +221,8 @@ class Reflections:
 
     def special_bins(self) -> dict:
         return {
-            "10A<d<=50A": (self.d > 10) & (self.d <= 50),
-            "d>50A": self.d > 50,
+            "10A<d<=50A": (self.d > 10) & ~self.beyond_limit,
+            "d>50A": self.beyond_limit,
             "d<0.6A": self.d < 0.6,
         }
 
