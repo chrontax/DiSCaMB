@@ -47,7 +47,8 @@ case "$backend" in
         cuda=${CUDA_PATH:-/usr/local/cuda}
         [ -x "$cuda/bin/nvcc" ] || fail "no CUDA toolkit in $cuda (needed to compile the kernels)"
         toolkit=$("$cuda/bin/nvcc" --version | sed -n 's/.*release \([0-9][0-9.]*\),.*/\1/p')
-        driver=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9][0-9.]*\).*/\1/p' | head -n1)
+        # "CUDA Version: X" up to driver 6xx, "CUDA UMD Version: X" from 620 on
+        driver=$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA \(UMD \)\{0,1\}Version: *\([0-9][0-9.]*\).*/\2/p' | head -n1)
         [ -n "$toolkit" ] || fail "cannot read the CUDA toolkit version from $cuda/bin/nvcc"
         [ -n "$driver" ] || fail "cannot read the CUDA version the driver supports from nvidia-smi"
         at_least "$driver" "$toolkit" \
