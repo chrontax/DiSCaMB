@@ -2043,6 +2043,13 @@ constexpr int kFracBits = 20;
 constexpr double kFracScale = 1.0 / double(1 << kFracBits);
 // Mott-Bethe constant, as in Engine3
 constexpr double kMottBethe = 0.023934;
+// GPU-MIX with electron scattering computes reflections with d >= this (A) in
+// FP64: the kMottBethe q / s^2 terms of charged atom types grow far above |F|
+// at low angle and cancel in F, so their FP32 rounding dominates the error
+constexpr double kElectronFp64MinD = 10.0;
+// those reflections are few, so their atom loop is split into this many
+// chunks to spread the FP64 work over the device
+constexpr int kElectronFp64AtomChunks = 64;
 // P_lm with l = 1..4 per radial set, (l, m) at l * l - 1 + l + m
 constexpr int kPlmStride = 24;
 
@@ -2168,12 +2175,18 @@ sycl::buffer<T> bufferOf(std::vector<T> &values) {
     return sycl::buffer<T>(values.begin(), values.end());
 }
 
+// Computes the reflections in.hkl_indices[reflections[i]]: writes their F and
+// adds their contributions to dTarget_dparam, so that subsets of the
+// reflections can run in different precisions. With atomChunks > 1 each
+// reflection is computed by atomChunks work-items, one per contiguous chunk of
+// the atom list, and the partial F are summed on the host.
 template <typename R, bool TABLE>
 void calculateSF_sycl_rebuilt(
-    const SyclInputs &in, const sf_engine_data_types::Engine4Settings &settings,
+    const SyclInputs &in, const std::vector<int> &reflections, int atomChunks,
+    const sf_engine_data_types::Engine4Settings &settings,
     std::vector<std::complex<REAL>> &f,
     std::vector<TargetFunctionAtomicParamDerivatives> &dTarget_dparam) {
-    const int hklCount = in.hklCount;
+    const int hklCount = reflections.size();
     if (hklCount == 0) return;
     const int nAtoms = in.nAtoms;
     const int nSymOps = in.nSymOps;
@@ -2365,7 +2378,8 @@ void calculateSF_sycl_rebuilt(
     // radial tables on a grid uniform in |h| from 0 to past the largest |h|;
     // every column is even in |h|, so the point below 0 mirrors point 1
     double hMax = 0.0;
-    for (const auto &hkl : in.hkl_indices) {
+    for (const int r : reflections) {
+        const auto &hkl = in.hkl_indices[r];
         double h2 = 0.0;
         for (int i = 0; i < 3; i++) {
             const double c = f2c.m[3 * i] * hkl[0] + f2c.m[3 * i + 1] * hkl[1] +
@@ -2401,13 +2415,13 @@ void calculateSF_sycl_rebuilt(
     std::vector<int32_t> hklFlat(size_t(hklCount) * 3);
     for (int i = 0; i < hklCount; i++)
         for (int k = 0; k < 3; k++)
-            hklFlat[3 * size_t(i) + k] = in.hkl_indices[i][k];
+            hklFlat[3 * size_t(i) + k] = in.hkl_indices[reflections[i]][k];
     std::vector<double> dTarget;
     if (anyDerivative) {
         dTarget.resize(size_t(hklCount) * 2);
         for (int i = 0; i < hklCount; i++) {
-            dTarget[2 * size_t(i)] = in.dTarget_df[i].real();
-            dTarget[2 * size_t(i) + 1] = in.dTarget_df[i].imag();
+            dTarget[2 * size_t(i)] = in.dTarget_df[reflections[i]].real();
+            dTarget[2 * size_t(i) + 1] = in.dTarget_df[reflections[i]].imag();
         }
     }
     std::vector<double> dXyzSum(size_t(trueNAtoms) * 3, 0.0);
@@ -2434,11 +2448,15 @@ void calculateSF_sycl_rebuilt(
     auto d_xyz_buf = bufferOf(dXyzSum);
     auto d_adp_buf = bufferOf(dAdpSum);
     auto d_occ_buf = bufferOf(dOccSum);
-    sycl::buffer<double> f_buf{sycl::range<1>(size_t(hklCount) * 2)};
+    // the reflections are padded to whole work-groups, once per atom chunk, so
+    // that a sub-group always walks a single chunk
+    constexpr size_t wgSize = 128;
+    const size_t chunkItems = (size_t(hklCount) + wgSize - 1) / wgSize * wgSize;
+    const size_t globalSize = chunkItems * atomChunks;
+    sycl::buffer<double> f_buf{
+        sycl::range<1>(size_t(hklCount) * atomChunks * 2)};
 
     sycl::queue queue;
-    constexpr size_t wgSize = 128;
-    const size_t globalSize = (size_t(hklCount) + wgSize - 1) / wgSize * wgSize;
 
     queue.submit([&](sycl::handler &cgh) {
         sycl::accessor hkl_ax(hkl_buf, cgh, sycl::read_only);
@@ -2467,10 +2485,12 @@ void calculateSF_sycl_rebuilt(
             sycl::nd_range<1>(globalSize, wgSize), [=](sycl::nd_item<1> item) {
                 const auto sg = item.get_sub_group();
                 const size_t gid = item.get_global_id(0);
-                const bool valid = gid < size_t(hklCount);
+                const int chunk = int(gid / chunkItems);
+                const size_t rid = gid % chunkItems;
+                const bool valid = rid < size_t(hklCount);
                 // padding work-items repeat the last reflection with dT/dF = 0,
                 // so that they take part in the sub-group reductions
-                const size_t id = valid ? gid : size_t(hklCount) - 1;
+                const size_t id = valid ? rid : size_t(hklCount) - 1;
                 const int hh = hkl_ax[3 * id];
                 const int kk = hkl_ax[3 * id + 1];
                 const int ll = hkl_ax[3 * id + 2];
@@ -2552,17 +2572,20 @@ void calculateSF_sycl_rebuilt(
                 // with derivatives, sub-groups start the atom loop at
                 // different atoms: walking it in step, they would queue their
                 // FP64 atomics on the same addresses
+                const int atomBegin = int(size_t(nAtoms) * chunk / atomChunks);
+                const int atomCount =
+                    int(size_t(nAtoms) * (chunk + 1) / atomChunks) - atomBegin;
                 int atomStart = 0;
-                if (anyDerivative && nAtoms > 0) {
+                if (anyDerivative && atomCount > 0) {
                     const size_t sgIndex =
                         item.get_group_linear_id() * sg.get_group_range()[0] +
                         sg.get_group_linear_id();
-                    atomStart = int((sgIndex * 7919) % size_t(nAtoms));
+                    atomStart = int((sgIndex * 7919) % size_t(atomCount));
                 }
-                for (int n = 0; n < nAtoms; n++) {
-                    const int a = atomStart + n < nAtoms
-                                      ? atomStart + n
-                                      : atomStart + n - nAtoms;
+                for (int n = 0; n < atomCount; n++) {
+                    const int a = atomBegin + (atomStart + n < atomCount
+                                                   ? atomStart + n
+                                                   : atomStart + n - atomCount);
                     const AtomData<R> at = atom_ax[a];
                     if (at.set != curSet) {
                         // radial terms, once per (reflection, radial set)
@@ -2802,8 +2825,9 @@ void calculateSF_sycl_rebuilt(
                     }
                 }
                 if (valid) {
-                    f_ax[2 * id] = fRe + double(tileRe);
-                    f_ax[2 * id + 1] = fIm + double(tileIm);
+                    const size_t o = 2 * (size_t(chunk) * hklCount + id);
+                    f_ax[o] = fRe + double(tileRe);
+                    f_ax[o + 1] = fIm + double(tileIm);
                 }
             });
     });
@@ -2812,16 +2836,22 @@ void calculateSF_sycl_rebuilt(
     sycl::host_accessor d_xyz_h(d_xyz_buf, sycl::read_only);
     sycl::host_accessor d_adp_h(d_adp_buf, sycl::read_only);
     sycl::host_accessor d_occ_h(d_occ_buf, sycl::read_only);
-    for (int i = 0; i < hklCount; i++)
-        f[i] = std::complex<REAL>(f_h[2 * size_t(i)], f_h[2 * size_t(i) + 1]);
+    for (int i = 0; i < hklCount; i++) {
+        std::complex<REAL> sum = 0.0;
+        for (int k = 0; k < atomChunks; k++) {
+            const size_t o = 2 * (size_t(k) * hklCount + i);
+            sum += std::complex<REAL>(f_h[o], f_h[o + 1]);
+        }
+        f[reflections[i]] = sum;
+    }
     for (int atom = 0; atom < trueNAtoms; atom++) {
         auto &d = dTarget_dparam[atom];
-        d.occupancy_derivatives = d_occ_h[atom];
+        d.occupancy_derivatives += d_occ_h[atom];
         for (size_t j = 0; j < d.adp_derivatives.size(); j++)
-            d.adp_derivatives[j] =
+            d.adp_derivatives[j] +=
                 two_pi_squared * d_adp_h[6 * size_t(atom) + j];
         for (int j = 0; j < 3; j++)
-            d.atomic_position_derivatives[j] =
+            d.atomic_position_derivatives[j] +=
                 -two_pi * d_xyz_h[3 * size_t(atom) + j];
     }
 }
@@ -3818,25 +3848,58 @@ void HansenCoppens_SF_Engine4::calculateSF(
     using Precision = sf_engine_data_types::Engine4Settings::Precision;
     const bool table = mSettings.radial ==
                        sf_engine_data_types::Engine4Settings::Radial::table;
+    auto rebuilt = [&](auto real, const std::vector<int> &reflections) {
+        using R = decltype(real);
+        if (table)
+            engine4_sycl::calculateSF_sycl_rebuilt<R, true>(
+                in, reflections, 1, mSettings, f, dTarget_dparam);
+        else
+            engine4_sycl::calculateSF_sycl_rebuilt<R, false>(
+                in, reflections, 1, mSettings, f, dTarget_dparam);
+    };
+    std::vector<int> allReflections(hklCount);
+    std::iota(allReflections.begin(), allReflections.end(), 0);
     switch (mSettings.precision) {
         case Precision::fp64:
             engine4_sycl::calculateSF_sycl_fp64(in, f, dTarget_dparam);
             break;
         case Precision::mixed:
-            if (table)
-                engine4_sycl::calculateSF_sycl_rebuilt<float, true>(
-                    in, mSettings, f, dTarget_dparam);
-            else
-                engine4_sycl::calculateSF_sycl_rebuilt<float, false>(
-                    in, mSettings, f, dTarget_dparam);
+            if (electron) {
+                const double maxH2 = 1.0 / (engine4_sycl::kElectronFp64MinD *
+                                            engine4_sycl::kElectronFp64MinD);
+                std::vector<int> fp32Reflections;
+                std::vector<int> fp64Reflections;
+                for (int i = 0; i < hklCount; i++) {
+                    Vector3d h;
+                    recUnitCell.fractionalToCartesian(
+                        {double(hkl_indices[i][0]),
+                         double(hkl_indices[i][1]),
+                         double(hkl_indices[i][2])},
+                        h);
+                    if (h[0] * h[0] + h[1] * h[1] + h[2] * h[2] <= maxH2)
+                        fp64Reflections.push_back(i);
+                    else
+                        fp32Reflections.push_back(i);
+                }
+                rebuilt(float(), fp32Reflections);
+                // few reflections: radial functions per reflection, which
+                // skips building the radial tables a second time, and the atom
+                // loop split into chunks
+                engine4_sycl::calculateSF_sycl_rebuilt<double, false>(
+                    in,
+                    fp64Reflections,
+                    std::max(1,
+                             std::min(nAtoms,
+                                      engine4_sycl::kElectronFp64AtomChunks)),
+                    mSettings,
+                    f,
+                    dTarget_dparam);
+            } else {
+                rebuilt(float(), allReflections);
+            }
             break;
         case Precision::intermediate:
-            if (table)
-                engine4_sycl::calculateSF_sycl_rebuilt<double, true>(
-                    in, mSettings, f, dTarget_dparam);
-            else
-                engine4_sycl::calculateSF_sycl_rebuilt<double, false>(
-                    in, mSettings, f, dTarget_dparam);
+            rebuilt(double(), allReflections);
             break;
     }
 #else
