@@ -218,19 +218,11 @@ def test_o7_estimators_against_exact_values(calc, sycl_warmup, report):
 
 def _atom_groups(xrs) -> dict:
     """Spec 7.3 groups of atoms: element, B range, special position, partial occupancy."""
-    from cctbx import adptbx
-
-    uc = xrs.unit_cell()
     special = set(xrs.special_position_indices())
     out = {}
-    for i, sc in enumerate(xrs.scatterers()):
-        el = sc.scattering_type
-        element = "H" if el in ("H", "D") else "C/N/O" if el in ("C", "N", "O") else "S/P" if el in ("S", "P") else "heavy"
-        u = adptbx.u_star_as_u_iso(uc, sc.u_star) if sc.flags.use_u_aniso() else sc.u_iso
-        b = u / structures.B_TO_U
-        brange = "B<2" if b < 2 else "B>50" if b > 50 else "2<=B<=50"
-        keys = [f"element:{element}", f"b:{brange}", "special" if i in special else "general",
-                "partial_occupancy" if sc.occupancy < 1 else "full_occupancy"]
+    for i, a in enumerate(metrics.atom_classes(xrs)):
+        keys = [f"element:{a['element_class']}", f"b:{a['b_class']}", "special" if i in special else "general",
+                "partial_occupancy" if a["occupancy"] < 1 else "full_occupancy"]
         for key in keys:
             out.setdefault(key, []).append(i)
     return out

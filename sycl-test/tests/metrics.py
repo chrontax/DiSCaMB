@@ -114,6 +114,29 @@ def free_components(scale: np.ndarray, special: Optional[np.ndarray]) -> np.ndar
     return ~special | (scale > CONSTRAINED * scale.max())
 
 
+def atom_classes(xrs) -> list:
+    """Per atom: label, element, B (from U_eq for anisotropic atoms),
+    occupancy, and the element and B classes of spec 7.3."""
+    from cctbx import adptbx
+
+    uc = xrs.unit_cell()
+    out = []
+    for sc in xrs.scatterers():
+        el = sc.scattering_type
+        u = adptbx.u_star_as_u_iso(uc, sc.u_star) if sc.flags.use_u_aniso() else sc.u_iso
+        b = float(adptbx.u_as_b(u))
+        out.append({
+            "label": sc.label,
+            "element": el,
+            "element_class": "H" if el in ("H", "D") else "C/N/O" if el in ("C", "N", "O")
+            else "S/P" if el in ("S", "P") else "heavy",
+            "b": b,
+            "b_class": "B<2" if b < 2 else "B>50" if b > 50 else "2<=B<=50",
+            "occupancy": float(sc.occupancy),
+        })
+    return out
+
+
 def r_g(test: np.ndarray, ref: np.ndarray) -> float:
     norm = np.linalg.norm(ref)
     return float(np.linalg.norm(test - ref) / norm) if norm else float(np.linalg.norm(test))
