@@ -30,7 +30,9 @@ case "${BUILD_KIND:-}" in
             -C "cmake.define.SYCL_INCLUDE_DIR=$DPCPP_ROOT/include"
             -C "cmake.define.SYCL_LIBRARY_DIR=$DPCPP_ROOT/lib"
             -C "cmake.define.SYCL_TARGETS=$SYCL_TARGETS"
-            -C "cmake.define.CMAKE_CXX_FLAGS=-I$prefix/include"
+            # without a higher inline threshold clang keeps sto_scattering::gFunction<l>
+            # out of line and CPU-FP64 (Engine3) runs 1.2-1.4x slower than with gcc
+            -C "cmake.define.CMAKE_CXX_FLAGS=-I$prefix/include -mllvm -inline-threshold=2000"
         )
         # clang links libomp from the env; it is not on the system linker path.
         export LIBRARY_PATH="$prefix/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"

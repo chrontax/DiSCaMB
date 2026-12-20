@@ -79,7 +79,9 @@ needs the i915 or xe kernel driver (the Arc GPUs' render nodes are passed). The
 script installs nothing on the host and refuses to run inside WSL2.
 
 The sycl build enables `TAAM_WITH_GPU_IMP_26` so `HansenCoppens_SF_Engine4`
-(engine `CPU_v4`) is compiled. Logs, build
+(engine `CPU_v4`) is compiled, and passes `-mllvm -inline-threshold=2000` so
+clang inlines the Slater radial functions (`sto_scattering::gFunction<l>`) as
+gcc does; without it CPU-FP64 (Engine3) runs 1.2-1.4x slower. Logs, build
 logs and `junit.xml` land in `sycl-test/results/<timestamp>/<system>-<backend>/`.
 
 `--git` clones `PYDISCAMB_REPO@PYDISCAMB_REF` (default discamb-project/pyDiSCaMB
