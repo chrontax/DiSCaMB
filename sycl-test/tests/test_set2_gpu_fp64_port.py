@@ -57,7 +57,10 @@ _comparisons: dict = {}
 def compare(calc, source_dir, case) -> dict:
     """CPU-FP64 and GPU-FP64 runs of one case, with metrics; cached per session."""
     if case in _comparisons:
+        # every test using the comparison reports its runtimes
+        calc.log.extend(_comparisons[case]["runs"])
         return _comparisons[case]
+    first_run = len(calc.log)
     model, hkl = build_case(case, source_dir)
     dtarget = random_dtarget(len(hkl), models.SEED)
     ref = calc.run(CPU_FP64, model, hkl, _ops(), {"dt": dtarget})
@@ -99,9 +102,9 @@ def compare(calc, source_dir, case) -> dict:
                 )
                 for name in SELECTION_NAMES
             },
-            "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s},
         },
     }
+    out["runs"] = calc.log[first_run:]
     _comparisons[case] = out
     return out
 
@@ -168,7 +171,6 @@ def test_g1_m2_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
         "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
         "worst": metrics.worst(hkl, e, d=d),
         "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all"), sumsq_g),
-        "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s, "sumsq_k20": sumsq.wall_s},
     }
     report(r)
     assert metrics.all_finite(*gpu.arrays.values())
@@ -203,7 +205,6 @@ def test_g1_t5_gpu_matches_cpu(calc, source_dir, sycl_warmup, report):
         "rel_l2": metrics.rel_l2(gpu["all.f"], ref["all.f"]),
         "worst": metrics.worst(hkl, e, d=d),
         "gradients": metrics.gradient_report(gpu.gradient("all"), ref.gradient("all"), sumsq_g),
-        "times_s": {"cpu": ref.wall_s, "gpu": gpu.wall_s, "sumsq_k20": sumsq.wall_s},
     }
     report(r)
     assert metrics.all_finite(*gpu.arrays.values())

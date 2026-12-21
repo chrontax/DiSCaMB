@@ -108,7 +108,10 @@ def pipeline(calc, source_dir, case, candidate) -> dict:
     """Everything the (M) tests need for one case and candidate; cached."""
     key = (case, candidate.name)
     if key in _pipelines:
+        # every test using the pipeline reports its runtimes
+        calc.log.extend(_pipelines[key]["runs"])
         return _pipelines[key]
+    first_run = len(calc.log)
     model, hkl = models.build_case(case, source_dir)
     xrs = model.xrs()
     refl = metrics.Reflections(xrs, hkl)
@@ -174,6 +177,7 @@ def pipeline(calc, source_dir, case, candidate) -> dict:
         "hessian": hess,
         "absent": absent,
     }
+    out["runs"] = calc.log[first_run:]
     _pipelines[key] = out
     return out
 

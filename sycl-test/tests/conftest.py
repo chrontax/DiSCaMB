@@ -8,6 +8,8 @@ module, the backend from ``ONEAPI_DEVICE_SELECTOR`` (else the GPU tools found),
 the system from /etc/os-release. ``--results-dir`` and ``--cache-dir`` move the
 outputs. Tests that need the SYCL build are marked ``@pytest.mark.sycl`` and
 skipped elsewhere. Tests marked ``veryslow`` run only with ``--run-veryslow``.
+Every test that runs structure-factor jobs gets their runtimes in its results
+file; the session's speedups over CPU-FP64 go to runtimes.json.
 """
 
 import functools
@@ -26,6 +28,9 @@ import pytest
 import tools
 
 TESTING_DIR = Path(__file__).resolve().parent.parent
+
+# the sf.Calculator runs of every test, for the session summary
+_session_runs: list = []
 
 
 @dataclass(frozen=True)
@@ -217,12 +222,58 @@ def calc(run_in_env, source_dir, cache_dir, tmp_path_factory):
     )
 
 
+def _result_path(request, results_dir: Path) -> Path:
+    return results_dir / request.module.__name__ / f"{request.node.name}.json"
+
+
+@pytest.fixture(autouse=True)
+def _runtimes(request, results_dir):
+    """Logs the test's structure-factor runs and adds ``runtimes`` (the runs
+    and ``sf.runtime_summary``) to its results file."""
+    if "calc" not in request.fixturenames:
+        yield
+        return
+    import sf
+
+    calc = request.getfixturevalue("calc")
+    calc.log = []
+    yield
+    runs, calc.log = calc.log, []
+    if not runs:
+        return
+    _session_runs.extend(runs)
+    out = _result_path(request, results_dir)
+    data = json.loads(out.read_text()) if out.exists() else {}
+    data["runtimes"] = {"runs": runs, **sf.runtime_summary(runs)}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(data, indent=2, default=float) + "\n")
+
+
+def pytest_terminal_summary(terminalreporter, config):
+    """Speedups over CPU-FP64 of every job of the session run by several
+    variants (each job and variant counted once), overall and per decade of
+    job size, to runtimes.json."""
+    if not _session_runs:
+        return
+    import sf
+
+    summary = sf.runtime_summary(_session_runs)
+    out = config.getoption("--results-dir").resolve() / "runtimes.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(summary, indent=2, default=float) + "\n")
+    terminalreporter.write_line(f"speedup over {sf.CPU_FP64.name}, geometric mean (jobs; total-time ratio) ({out}):")
+    for variant, s in summary[f"speedup_vs_{sf.CPU_FP64.name}"].items():
+        cells = [("all", s["all"]), *((f"{size} terms", b) for size, b in s["by_terms"].items())]
+        terminalreporter.write_line(f"  {variant}: " + ", ".join(
+            f"{label} {b['geometric_mean']:.1f}x ({b['jobs']}; {b['total_time_ratio']:.1f}x)" for label, b in cells))
+
+
 @pytest.fixture
 def report(request, results_dir):
     """``report(data)`` saves ``data`` as results/<module>/<test>.json and prints it."""
 
     def save(data: dict) -> None:
-        out = results_dir / request.module.__name__ / f"{request.node.name}.json"
+        out = _result_path(request, results_dir)
         out.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps(data, indent=2, default=float)
         out.write_text(text + "\n")
@@ -244,7 +295,12 @@ def sycl_warmup(calc):
 
     model = models.t0("xray")
     hkl = structures.miller_indices(model.xrs(), 2.0)
-    run = calc.run(GPU_FP64, model, hkl, [{"op": "f_calc", "name": "f"}])
+    # not one of the requesting test's runs
+    log, calc.log = calc.log, []
+    try:
+        run = calc.run(GPU_FP64, model, hkl, [{"op": "f_calc", "name": "f"}])
+    finally:
+        calc.log = log
     print(
         f"\n[sycl warm-up] Engine4 on tyrosine: {run.wall_s:.1f}s (includes kernel JIT)"
     )

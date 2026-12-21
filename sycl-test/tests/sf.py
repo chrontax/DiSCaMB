@@ -6,12 +6,15 @@ engine with ``precision: mixed``; in GPU images all of them come from the one
 SYCL build. ``Calculator.run`` writes the job files, runs
 ``workloads/sf_worker.py`` and returns the arrays. CPU-FP64 results are cached
 by content (spec 5.1) under the cache directory; the key includes a
-fingerprint of the sources the variant's engine depends on.
+fingerprint of the sources the variant's engine depends on. Every run (cached
+or not) is logged with its times, and ``runtime_summary`` compares the
+variants that ran the same job.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -142,12 +145,46 @@ def _hash_array(a: np.ndarray) -> str:
     return hashlib.sha256(np.ascontiguousarray(a).tobytes() + str(a.dtype).encode()).hexdigest()
 
 
+def _digest(doc: dict) -> str:
+    return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]
+
+
+@functools.lru_cache(maxsize=None)
+def _order_z(hall: str) -> int:
+    from cctbx import sgtbx
+
+    return sgtbx.space_group_info("Hall: " + hall).group().order_z()
+
+
 @dataclass
 class Calculator:
     run_in_env: Callable
     cache_dir: Path
     fingerprints: Dict[str, str]
     work_dir: Path = field(default_factory=lambda: Path(tempfile.mkdtemp(prefix="sf-")))
+    # a record per run (see _log_run); conftest gives every test a new list
+    log: list = field(default_factory=list)
+
+    def _log_run(self, variant: Variant, model: Model, hkl: np.ndarray, ops: Sequence[dict], job: str,
+                 info: dict, cached: bool) -> None:
+        """compute_s is the sum of the worker's op times: no process start,
+        imports or setup (structure, TAAM typing, indices), which setup_s and
+        wall_s include. A cached run has the times measured when it ran.
+        terms, the size of the job, is reflections x atoms in the unit cell."""
+        op_times = [o.get("wall_s") for o in info.get("ops", {}).values()]
+        self.log.append({
+            "job": job,
+            "variant": variant.name,
+            "model": model.name,
+            "reflections": int(len(hkl)),
+            "terms": int(len(hkl)) * len(model.base["scatterers"]) * _order_z(model.base["hall"]),
+            "ops": [o["op"] + (f" x{o.get('k', o.get('repeats'))}" if "k" in o or "repeats" in o else "")
+                    for o in ops],
+            "compute_s": sum(op_times) if op_times and None not in op_times else None,
+            "setup_s": info.get("setup_s"),
+            "wall_s": info["wall_s"],
+            "cached": cached,
+        })
 
     def run(
         self,
@@ -179,11 +216,15 @@ class Calculator:
             "env": extra_env or {},
             "fingerprint": self.fingerprints[variant.engine],
         }
-        key = hashlib.sha256(json.dumps(key_doc, sort_keys=True).encode()).hexdigest()[:32]
+        key = _digest(key_doc)
+        # the same job under any variant, for comparing their runtimes
+        job_key = _digest({**{k: v for k, v in key_doc.items() if k not in ("kwargs", "fingerprint")},
+                           "model_kwargs": model.kwargs, "bank": model.bank})
         use_cache = (not variant.on_gpu) if cache is None else cache
         cached = self.cache_dir / "sf" / f"{key}.npz"
         if use_cache and cached.exists():
             info = json.loads(cached.with_suffix(".json").read_text())
+            self._log_run(variant, model, hkl, ops, job_key, info, cached=True)
             with np.load(cached) as data:
                 return Result({k: data[k] for k in data.files}, info, info["wall_s"])
 
@@ -222,6 +263,7 @@ class Calculator:
             return Result({}, {"returncode": run.returncode, "stderr": run.stderr}, run.wall_time_s)
         info = parse_result(run.stdout)
         info["wall_s"] = run.wall_time_s
+        self._log_run(variant, model, hkl, ops, job_key, info, cached=False)
         with np.load(out) as data:
             result = Result({k: data[k] for k in data.files}, info, run.wall_time_s)
         if use_cache:
@@ -232,6 +274,43 @@ class Calculator:
             cached.with_suffix(".json").write_text(json.dumps(info))
         shutil.rmtree(job_dir, ignore_errors=True)
         return result
+
+
+def _speedup_stats(base: np.ndarray, t: np.ndarray) -> dict:
+    ratio = base / t
+    return {"jobs": int(ratio.size), "geometric_mean": float(np.exp(np.log(ratio).mean())),
+            "min": float(ratio.min()), "max": float(ratio.max()), "total_time_ratio": float(base.sum() / t.sum())}
+
+
+def runtime_summary(runs: Sequence[dict], baseline: str = CPU_FP64.name) -> dict:
+    """The jobs run by more than one variant, with each variant's compute_s
+    (the first run of a job and variant counts), and per variant its speedup
+    over ``baseline`` on the jobs both ran: geometric mean, range, and the
+    ratio of the summed times (which weights large jobs), over all of them
+    and per decade of job size (terms), since small jobs pay the fixed cost
+    of a GPU call."""
+    jobs: dict = {}
+    for r in runs:
+        if r["compute_s"]:
+            job = jobs.setdefault(r["job"], {"model": r["model"], "reflections": r["reflections"],
+                                             "terms": r["terms"], "ops": r["ops"], "compute_s": {}})
+            job["compute_s"].setdefault(r["variant"], r["compute_s"])
+    pairs: dict = {}
+    for job in jobs.values():
+        times = job["compute_s"]
+        for variant, t in times.items():
+            if baseline in times and variant != baseline:
+                pairs.setdefault(variant, []).append((times[baseline], t, job["terms"]))
+    speedup = {}
+    for variant, p in sorted(pairs.items()):
+        base, t, terms = np.array(p, dtype=float).T
+        decade = np.floor(np.log10(terms)).astype(int)
+        speedup[variant] = {
+            "all": _speedup_stats(base, t),
+            "by_terms": {f"1e{d}-1e{d + 1}": _speedup_stats(base[decade == d], t[decade == d])
+                         for d in sorted(set(decade.tolist()))},
+        }
+    return {"jobs": [j for j in jobs.values() if len(j["compute_s"]) > 1], f"speedup_vs_{baseline}": speedup}
 
 
 def parse_result(stdout: str) -> dict:
