@@ -30,8 +30,8 @@ Options:
                           (default: \${XDG_CACHE_HOME:-~/.cache}/discamb-testing)
   -g, --git               test sources cloned from git instead of the local tree;
                           honours PYDISCAMB_REPO, PYDISCAMB_REF, DISCAMB_REPO, DISCAMB_REF
-  -d, --debug             also show progress, provisioning and setup
-                          (always saved under the output directory)
+  -d, --debug             also show progress, provisioning, setup and verbose
+                          pytest output (always saved under the output directory)
   -h, --help              show this help
 EOF
 }
@@ -231,13 +231,28 @@ for dir in "$OUTPUT_DIR" "$CACHE_DIR" "${PYDISCAMB_DIR:-}"; do
 done
 trap 'exit 130' INT TERM
 
+# Colors and the terminal width for pytest, whose output is piped and so sees
+# no terminal: its progress dots are colored and fill the console's lines.
+pytest_term_env=(PYTEST_COLOR=no)
+if [ -t 1 ]; then
+    pytest_term_env=(PYTEST_COLOR=yes "COLUMNS=$(tput cols 2>/dev/null || echo 80)")
+fi
+
+# run_logged <tag> <logfile> <show> <cmd...>: runs cmd with its output in
+# logfile, and on the console when show=1: line by line with a [tag] prefix
+# under --debug, else as it comes (pytest's progress dots arrive without a
+# newline), the log then stripped of color codes.
 run_logged() {
     local tag=$1 logfile=$2 show=$3 rc
     shift 3
     set +e
-    if [ "$show" = 1 ]; then
+    if [ "$show" = 1 ] && [ "$DEBUG" = 1 ]; then
         "$@" 2>&1 | tee "$logfile" | sed -u "s/^/[$tag] /"
         rc=${PIPESTATUS[0]}
+    elif [ "$show" = 1 ]; then
+        "$@" 2>&1 | tee "$logfile"
+        rc=${PIPESTATUS[0]}
+        sed -i 's/\x1b\[[0-9;]*[mK]//g' "$logfile"
     else
         "$@" >"$logfile" 2>&1
         rc=$?
@@ -299,7 +314,7 @@ run_backend() {
         WORK_DIR="$prefix/work" RESULTS_DIR="$result_dir" SOURCE_DIR="$PYDISCAMB_DIR" \
         CACHE="$prefix/cache" \
         TEST_SYSTEM=ubuntu SOURCE_MODE="$SOURCE_MODE" \
-        PYTEST_ARGS="${pytest_args[*]}" DEBUG="$DEBUG" \
+        PYTEST_ARGS="${pytest_args[*]}" "${pytest_term_env[@]}" DEBUG="$DEBUG" \
         "$COMMON_DIR/run-tests.sh"
 }
 
@@ -308,6 +323,7 @@ failures=0
 
 for backend in "${backends[@]}"; do
     tag="ubuntu-$backend"
+    printf '==> %s\n' "$tag"
     start=$SECONDS
     rc=0
     (run_backend "$backend") || rc=$?

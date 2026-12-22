@@ -55,12 +55,16 @@ lib/discamb/sycl-test/test-linux.sh -d              # also show progress, image 
 lib/discamb/sycl-test/test-linux.sh --gpu-counters  # CAP_SYS_ADMIN for Nsight Compute (test_ps7)
 ```
 
-By default the console shows only pytest output (one line per test, with what
-the test prints streamed live and every line prefixed with `[<test name>]`),
-errors and the final summary. Everything else is always saved: `image-build.log`,
-`setup.log` (source copy, build, device check), `build.log` (pip/CMake output)
-and `run.log` per `<system>-<backend>`; `-d` prints it live as well. Each test
-also writes its measurements to `<test module>/<test name>.json` there.
+By default the console shows, under a `==> <system>-<backend>` header per run,
+only pytest's progress dots (`pytest -q`), short tracebacks of failed tests with
+what they printed, the speedup over CPU-FP64 of the session's jobs, errors and the final summary.
+Everything else is always saved: `image-build.log`, `setup.log` (source copy,
+build, device check), `build.log` (pip/CMake output), `run.log` (the console
+output) and `junit.xml` (with what every test printed) per
+`<system>-<backend>`. `-d` prints the logs live as well and runs pytest
+verbosely (one line per test, with what the test prints streamed live and every
+line prefixed with `[<test name>]`). Each test also writes its measurements to
+`<test module>/<test name>.json` there.
 
 CPU-FP64 reference results are cached in `sycl-test/cache/<system>-<backend>/`
 (`-c` to move it), keyed by the job and a hash of the sources the reference

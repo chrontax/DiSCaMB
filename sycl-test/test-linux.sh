@@ -28,8 +28,9 @@ Options:
   -c, --cache-dir DIR     reference results reused between runs (default: sycl-test/cache)
   -g, --git               test sources cloned from git instead of the local tree;
                           honours PYDISCAMB_REPO, PYDISCAMB_REF, DISCAMB_REPO, DISCAMB_REF
-  -d, --debug             also show progress, image builds and container setup
-                          (always saved under the output directory)
+  -d, --debug             also show progress, image builds, container setup and
+                          verbose pytest output (always saved under the output
+                          directory)
       --gpu-counters      give GPU containers CAP_SYS_ADMIN so Nsight Compute can
                           read the GPU performance counters (test_ps7)
   -h, --help              show this help
@@ -211,13 +212,28 @@ running_container=""
 trap '[ -n "$running_container" ] && docker kill "$running_container" >/dev/null 2>&1' EXIT
 trap 'exit 130' INT TERM
 
+# Colors and the terminal width for pytest in the container, which sees no
+# terminal: its progress dots are colored and fill the console's lines.
+pytest_term_env=(-e PYTEST_COLOR=no)
+if [ -t 1 ]; then
+    pytest_term_env=(-e PYTEST_COLOR=yes -e "COLUMNS=$(tput cols 2>/dev/null || echo 80)")
+fi
+
+# run_logged <tag> <logfile> <show> <cmd...>: runs cmd with its output in
+# logfile, and on the console when show=1: line by line with a [tag] prefix
+# under --debug, else as it comes (pytest's progress dots arrive without a
+# newline), the log then stripped of color codes.
 run_logged() {
     local tag=$1 logfile=$2 show=$3 rc
     shift 3
     set +e
-    if [ "$show" = 1 ]; then
+    if [ "$show" = 1 ] && [ "$DEBUG" = 1 ]; then
         "$@" 2>&1 | tee "$logfile" | sed -u "s/^/[$tag] /"
         rc=${PIPESTATUS[0]}
+    elif [ "$show" = 1 ]; then
+        "$@" 2>&1 | tee "$logfile"
+        rc=${PIPESTATUS[0]}
+        sed -i 's/\x1b\[[0-9;]*[mK]//g' "$logfile"
     else
         "$@" >"$logfile" 2>&1
         rc=$?
@@ -260,6 +276,7 @@ for backend in "${backends[@]}"; do
             continue
         fi
 
+        printf '==> %s\n' "$tag"
         log "[$tag] building image $image"
         if ! build_image "$tag" "$image" "$dockerfile" "$result_dir/image-build.log"; then
             if [ "$DEBUG" != 1 ]; then
@@ -274,7 +291,7 @@ for backend in "${backends[@]}"; do
         # write to the bind mounts otherwise; it relabels nothing on the host.
         run_args=(--rm --init --security-opt label=disable "${gpu_args[@]}"
             -e SOURCE_MODE="$SOURCE_MODE"
-            -e PYTEST_ARGS="${pytest_args[*]}"
+            -e PYTEST_ARGS="${pytest_args[*]}" "${pytest_term_env[@]}"
             -e DEBUG="$DEBUG"
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)"
             -v "$result_dir:/results"

@@ -19,8 +19,14 @@
 #                  git: clone PYDISCAMB_REPO@PYDISCAMB_REF and replace the
 #                       lib/discamb submodule with DISCAMB_REPO@DISCAMB_REF
 #   PYTEST_ARGS    extra arguments passed to pytest (word-split)
+#   PYTEST_COLOR   pytest --color value (default auto; the callers pass yes
+#                  when their console is a terminal, which pytest cannot see)
 #   DEBUG          1: also print the setup log (always written to
-#                  /results/setup.log); otherwise only pytest output and errors
+#                  /results/setup.log) and run pytest verbosely (-v -s -rA);
+#                  otherwise only pytest's progress dots, failures (with what
+#                  the failed tests printed), the speedup summary and errors
+#                  are printed; what every test prints is kept in
+#                  /results/junit.xml
 #   HOST_UID/GID   owner given to files written to /results
 set -euo pipefail
 
@@ -134,14 +140,18 @@ run_tests() {
     local tests_dir="$SRC/lib/discamb/sycl-test/tests"
     [ -d "$tests_dir" ] || die "test directory $tests_dir does not exist"
 
-    local -a extra=()
+    local -a extra=() output=(-v -s -rA)
     read -r -a extra <<<"$PYTEST_ARGS"
+    if [ "$DEBUG" != 1 ]; then
+        output=(-q --tb=short --disable-warnings)
+    fi
 
     log "running pytest in $tests_dir"
     local rc=0
-    (cd "$tests_dir" && "$ENV_EXEC" python -m pytest -v -s -p no:cacheprovider -rA \
+    (cd "$tests_dir" && "$ENV_EXEC" python -m pytest "${output[@]}" \
+        --color="${PYTEST_COLOR:-auto}" -p no:cacheprovider \
         --results-dir "$RESULTS" --cache-dir "$CACHE" \
-        --junitxml="$RESULTS/junit.xml" "${extra[@]}" .) || rc=$?
+        --junitxml="$RESULTS/junit.xml" -o junit_logging=all "${extra[@]}" .) || rc=$?
     # pytest exit code 5 means no tests were collected.
     if [ "$rc" -eq 5 ]; then
         printf '[%s] no tests collected\n' "$TAG"
